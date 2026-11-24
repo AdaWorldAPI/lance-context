@@ -949,15 +949,29 @@ pub async fn stage_with_options(
         }
         let ids: Vec<_> = ids.into_iter().collect();
         lookup_ids = ids.len();
+        let lookup = crate::id_lookup::default_id_lookup();
         for chunk in ids.chunks(1024) {
-            let mut scanner = dataset.scan();
-            scanner.project(&[options.key_column.as_str()])?;
-            scanner.filter_expr(
-                col(&options.key_column)
-                    .in_list(chunk.iter().map(|id| lit(id.clone())).collect(), false),
-            );
-            let mut rows = scanner.try_into_stream().await?;
-            while let Some(batch) = rows.try_next().await? {
+            // The IdLookup seam covers the `id` column. Another key column keeps
+            // the scanner path, so a store keyed on it behaves as before.
+            let found = if options.key_column == lance_context_api::schema_spec::ID_COLUMN {
+                let chunk: Vec<&str> = chunk.iter().map(String::as_str).collect();
+                crate::id_lookup::lookup_plain(
+                    lookup.as_ref(),
+                    &dataset,
+                    &chunk,
+                    &[lance_context_api::schema_spec::ID_COLUMN],
+                )
+                .await?
+            } else {
+                let mut scanner = dataset.scan();
+                scanner.project(&[options.key_column.as_str()])?;
+                scanner.filter_expr(
+                    col(&options.key_column)
+                        .in_list(chunk.iter().map(|id| lit(id.clone())).collect(), false),
+                );
+                scanner.try_into_stream().await?.try_collect::<Vec<_>>().await?
+            };
+            for batch in found {
                 let column = batch
                     .column(0)
                     .as_any()
