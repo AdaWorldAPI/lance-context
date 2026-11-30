@@ -17,12 +17,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use arrow_array::{Array, LargeStringArray, RecordBatch, StringArray, UInt64Array};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use lance::{Dataset, Error as LanceError, Result as LanceResult};
+use lance_io::object_store::ObjectStore;
 use lance_context_api::schema_spec::ID_COLUMN;
 use lance_graph_mask_risc::{
     execute_into, words_for, Foreign, LaneRef, Out, Planes, Scratch, Value,
@@ -47,12 +48,17 @@ fn key_of(id: &str) -> u64 {
 struct IdLane {
     uri: String,
     version: u64,
+    /// The object store the lane was read through. Two handles on one URI
+    /// opened with different storage options (another endpoint, say) get
+    /// different stores, so a lane is never reused across them. `Weak` keeps
+    /// the allocation, so the address cannot be reused by a new store.
+    store: Weak<ObjectStore>,
     keys: Vec<u64>,
     row_ids: Vec<u64>,
 }
 
 impl IdLane {
-    async fn build(dataset: &Dataset) -> LanceResult<Self> {
+    async fn build(dataset: &Dataset, store: &Arc<ObjectStore>) -> LanceResult<Self> {
         let mut scanner = dataset.scan();
         scanner.project(&[ID_COLUMN])?.with_row_id();
         let mut stream = scanner.try_into_stream().await?;
@@ -77,13 +83,16 @@ impl IdLane {
         Ok(Self {
             uri: dataset.uri().to_string(),
             version: dataset.version().version,
+            store: Arc::downgrade(store),
             keys,
             row_ids,
         })
     }
 
-    fn matches(&self, dataset: &Dataset) -> bool {
-        self.version == dataset.version().version && self.uri == dataset.uri()
+    fn matches(&self, dataset: &Dataset, store: &Arc<ObjectStore>) -> bool {
+        self.version == dataset.version().version
+            && self.uri == dataset.uri()
+            && Weak::ptr_eq(&self.store, &Arc::downgrade(store))
     }
 
     /// Row ids whose key equals the key of one of `ids`, in lane order.
@@ -203,16 +212,17 @@ impl QuackIdLookup {
     }
 
     async fn lane_for(&self, dataset: &Dataset) -> LanceResult<Arc<IdLane>> {
+        let store = dataset.object_store(None).await?;
         {
             let cached = self.lanes.lock().expect("lane cache lock");
             if let Some(lane) = cached
                 .get(dataset.uri())
-                .filter(|lane| lane.matches(dataset))
+                .filter(|lane| lane.matches(dataset, &store))
             {
                 return Ok(lane.clone());
             }
         }
-        let lane = Arc::new(IdLane::build(dataset).await?);
+        let lane = Arc::new(IdLane::build(dataset, &store).await?);
         let mut cached = self.lanes.lock().expect("lane cache lock");
         if cached.len() >= MAX_LANES && !cached.contains_key(dataset.uri()) {
             if let Some(evict) = cached.keys().next().cloned() {
