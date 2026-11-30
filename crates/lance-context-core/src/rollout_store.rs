@@ -56,7 +56,10 @@ use arrow_array::{
     Int8Array, LargeBinaryArray, LargeStringArray, ListArray, RecordBatch, StringArray,
     TimestampMicrosecondArray, UInt64Array,
 };
-use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, TimeUnit};
+#[cfg(feature = "datafusion-sql")]
+use arrow_schema::FieldRef;
+use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
+#[cfg(feature = "datafusion-sql")]
 use datafusion::datasource::MemTable;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::expressions::PhysicalSortExpr;
@@ -64,7 +67,9 @@ use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
+#[cfg(feature = "datafusion-sql")]
 use datafusion::sql::parser::{DFParser, Statement as DFStatement};
+#[cfg(feature = "datafusion-sql")]
 use datafusion::sql::sqlparser::ast::Statement as SqlStatement;
 use futures::{stream, FutureExt, StreamExt, TryStreamExt};
 use lance::dataset::mem_wal::{ShardManifestStore, ShardSnapshot};
@@ -264,17 +269,21 @@ pub struct RolloutPage {
 }
 
 /// Table name the ad-hoc SQL console binds an experiment's records to.
+#[cfg(feature = "datafusion-sql")]
 pub const SQL_TABLE_NAME: &str = "records";
 
 /// Upper bound on rows materialized into the in-memory `records` table for an
 /// ad-hoc SQL query. Guards master memory against a huge experiment.
+#[cfg(feature = "datafusion-sql")]
 pub const SQL_MAX_SCAN_ROWS: usize = 200_000;
 
 /// Upper bound on rows returned by an ad-hoc SQL query. Hitting it flags the
 /// result `truncated` rather than silently dropping rows.
+#[cfg(feature = "datafusion-sql")]
 pub const SQL_MAX_RESULT_ROWS: usize = 10_000;
 
 /// Result of [`RolloutStore::query_sql`]: column names plus JSON-encoded rows.
+#[cfg(feature = "datafusion-sql")]
 #[derive(Debug, Clone)]
 pub struct SqlQueryResult {
     /// Output column names, in select order.
@@ -292,6 +301,7 @@ pub struct SqlQueryResult {
 /// DDL (`CREATE`/`DROP`/…), `COPY`, and `EXPLAIN ANALYZE` side effects. Because
 /// the console only registers one fixed in-memory table, there is no catalog
 /// surface to mutate even if a statement slipped through.
+#[cfg(feature = "datafusion-sql")]
 fn ensure_select_only(sql: &str) -> LanceResult<()> {
     let statements = DFParser::parse_sql(sql)
         .map_err(|err| LanceError::invalid_input(format!("could not parse SQL: {err}")))?;
@@ -312,6 +322,7 @@ fn ensure_select_only(sql: &str) -> LanceResult<()> {
 /// [`SQL_MAX_RESULT_ROWS`] and flagging `truncated` when the cap is reached.
 /// `columns` is taken from the query plan schema so it is populated even for a
 /// zero-row result.
+#[cfg(feature = "datafusion-sql")]
 fn sql_batches_to_result(
     columns: Vec<String>,
     batches: Vec<RecordBatch>,
@@ -1584,6 +1595,7 @@ impl RolloutStore {
     ///
     /// A syntactically invalid or non-`SELECT` query returns
     /// [`LanceError::InvalidInput`] so callers can surface it as a 400.
+    #[cfg(feature = "datafusion-sql")]
     pub async fn query_sql(&self, sql: &str) -> LanceResult<SqlQueryResult> {
         ensure_select_only(sql)?;
 
@@ -2044,6 +2056,7 @@ impl RolloutStore {
 
     /// Top-level column names excluding `binary_payload`, so list-style scans
     /// never materialize artifact bytes.
+    #[cfg(feature = "datafusion-sql")]
     fn non_blob_columns(&self) -> Vec<String> {
         Self::non_blob_columns_for(&self.base.dataset)
     }
@@ -2735,17 +2748,24 @@ mod tests {
         let reader = RolloutStore::open(uri).await.unwrap();
         std::fs::write(dir.path().join("_wal_readers_v1"), b"unavailable").unwrap();
         assert!(reader.get_blob("protected").await.is_err());
-        assert!(reader.query_sql("SELECT id FROM records").await.is_err());
-        assert!(matches!(
-            reader.query_sql("DELETE FROM records").await,
-            Err(LanceError::InvalidInput { .. })
-        ));
+        #[cfg(feature = "datafusion-sql")]
+        {
+            assert!(reader.query_sql("SELECT id FROM records").await.is_err());
+            assert!(matches!(
+                reader.query_sql("DELETE FROM records").await,
+                Err(LanceError::InvalidInput { .. })
+            ));
+        }
         assert_eq!(reader.pending_wal_generations().await.unwrap(), 1);
     }
 
     #[tokio::test]
     async fn wal_lifetime_covers_sql_and_blob_reads() {
-        for blob in [false, true] {
+        // The SQL case needs the console; the blob case always runs.
+        for blob in [false, true]
+            .into_iter()
+            .filter(|blob| *blob || cfg!(feature = "datafusion-sql"))
+        {
             let dir = TempDir::new().unwrap();
             let uri = dir.path().to_str().unwrap();
             let mut writer = RolloutStore::open(uri).await.unwrap();
@@ -2760,8 +2780,15 @@ mod tests {
                     Ok(reader.get_blob("protected").await?.as_deref()
                         == Some(b"protected-payload".as_slice()))
                 } else {
-                    let result = reader.query_sql("SELECT id FROM records").await?;
-                    Ok(result.rows == vec![vec![serde_json::json!("protected")]])
+                    #[cfg(feature = "datafusion-sql")]
+                    {
+                        let result = reader.query_sql("SELECT id FROM records").await?;
+                        Ok(result.rows == vec![vec![serde_json::json!("protected")]])
+                    }
+                    #[cfg(not(feature = "datafusion-sql"))]
+                    {
+                        unreachable!("the SQL case is filtered out without datafusion-sql")
+                    }
                 }
             };
             assert!(
@@ -2777,7 +2804,11 @@ mod tests {
 
     #[tokio::test]
     async fn wal_snapshot_after_drain_sql_and_blob_reads() {
-        for blob in [false, true] {
+        // The SQL case needs the console; the blob case always runs.
+        for blob in [false, true]
+            .into_iter()
+            .filter(|blob| *blob || cfg!(feature = "datafusion-sql"))
+        {
             let dir = TempDir::new().unwrap();
             let uri = dir.path().to_str().unwrap();
             let mut writer = RolloutStore::open(uri).await.unwrap();
@@ -2792,8 +2823,15 @@ mod tests {
                     Ok(reader.get_blob("protected").await?.as_deref()
                         == Some(b"protected-payload".as_slice()))
                 } else {
-                    let result = reader.query_sql("SELECT id FROM records").await?;
-                    Ok(result.rows == vec![vec![serde_json::json!("protected")]])
+                    #[cfg(feature = "datafusion-sql")]
+                    {
+                        let result = reader.query_sql("SELECT id FROM records").await?;
+                        Ok(result.rows == vec![vec![serde_json::json!("protected")]])
+                    }
+                    #[cfg(not(feature = "datafusion-sql"))]
+                    {
+                        unreachable!("the SQL case is filtered out without datafusion-sql")
+                    }
                 }
             };
             assert!(
@@ -9702,6 +9740,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "datafusion-sql")]
     #[test]
     fn ensure_select_only_accepts_select_and_cte() {
         assert!(ensure_select_only("SELECT * FROM records").is_ok());
@@ -9709,6 +9748,7 @@ mod tests {
         assert!(ensure_select_only("WITH t AS (SELECT id FROM records) SELECT * FROM t").is_ok());
     }
 
+    #[cfg(feature = "datafusion-sql")]
     #[test]
     fn ensure_select_only_rejects_mutations_and_multi_statements() {
         for sql in [
@@ -9727,6 +9767,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "datafusion-sql")]
     #[test]
     fn query_sql_runs_select_over_merged_records() {
         let dir = TempDir::new().unwrap();
@@ -9778,6 +9819,7 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "datafusion-sql")]
     #[test]
     fn query_sql_on_empty_experiment_returns_zero_rows() {
         let dir = TempDir::new().unwrap();

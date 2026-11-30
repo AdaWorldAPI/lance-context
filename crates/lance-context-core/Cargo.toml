@@ -11,13 +11,21 @@ keywords = ["context", "multimodal", "lance", "agents", "storage"]
 categories = ["database", "data-structures", "science"]
 
 [features]
-default = ["metrics"]
+default = ["metrics", "datafusion-sql"]
+# The ad-hoc SQL console (`RolloutStore::query_sql`): DataFusion used as a query
+# engine (SQL parser, `SessionContext`, `MemTable`). Off removes only that
+# surface; Lance itself still depends on DataFusion, and the scanner filters,
+# record-batch streams and the paged LSM sort keep using it.
+datafusion-sql = []
 # Emit Prometheus metrics for store operations (add/flush/WAL merge latency).
 # Optional so downstream consumers embedding this library are not forced to take
 # the `metrics` dependency; call sites compile to nothing when disabled.
 metrics = ["dep:metrics"]
 # Opt-in storage diagnostics; share the application's existing metrics recorder.
 lance-io-metrics = ["metrics", "lance/metrics"]
+# Id lookups through lance-graph's Quack over a per-version u64 key lane
+# (`QuackIdLookup`). Off by default; the scanner arm needs nothing extra.
+quack = ["dep:lance-graph-quack", "dep:lance-graph-mask-risc"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -58,6 +66,8 @@ clap = { version = "4", features = ["derive", "env"] }
 etcd-client = { version = "0.19", features = ["tls"] }
 tracing = "0.1"
 uuid = { version = "1.20.0", features = ["v4", "v5", "v7"] }
+lance-graph-quack = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-mask-risc = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
 
 [dev-dependencies]
 # Snapshotting recorder so tests can assert which metric series an operation
