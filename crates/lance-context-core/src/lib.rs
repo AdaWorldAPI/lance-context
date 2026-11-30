@@ -29,6 +29,8 @@ mod registry;
 mod registry_etcd;
 mod rollout;
 pub mod rollout_append;
+#[cfg(feature = "lanes")]
+pub mod rollout_lanes;
 mod rollout_store;
 pub mod serde;
 pub mod shredding;

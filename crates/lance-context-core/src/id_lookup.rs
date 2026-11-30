@@ -139,6 +139,28 @@ impl IdLookup for ScannerIdLookup {
             }
             return Ok(Some(batches));
         }
+        if let [id] = ids {
+            // One id keeps Lance's native point-lookup route: an equality
+            // filter and a one-row limit, as `get` read before this seam. The
+            // batch scanner's explicit offset would disable that planner and
+            // scan every pending generation even when the newest holds the row.
+            let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
+            let scanner = StorageBase::lsm_scanner_for_dataset(
+                view.dataset,
+                ID_COLUMN,
+                ListSource::All,
+                view.snapshots.to_vec(),
+            )
+            .project(&refs)?
+            .filter_expr(col(ID_COLUMN).eq(lit(*id)))
+            .limit(Some(1), None)?;
+            let mut stream = scanner.try_into_stream().await?;
+            let mut batches = Vec::new();
+            while let Some(batch) = stream.try_next().await? {
+                batches.push(batch);
+            }
+            return Ok(Some(batches));
+        }
         let scanner = StorageBase::lsm_scanner_for_dataset(
             view.dataset,
             ID_COLUMN,
