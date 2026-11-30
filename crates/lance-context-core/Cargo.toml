@@ -26,6 +26,14 @@ lance-io-metrics = ["metrics", "lance/metrics"]
 # Id lookups through lance-graph's Quack over a per-version u64 key lane
 # (`QuackIdLookup`). Off by default; the scanner arm needs nothing extra.
 quack = ["dep:lance-graph-quack", "dep:lance-graph-mask-risc"]
+# Rollout reads through positions, recipe lanes and a cube; no DataFusion on that path.
+lanes = [
+    "dep:lance-graph-contract",
+    "dep:lance-graph-dt64",
+    "dep:lance-graph-intake",
+    "dep:lance-graph-vrl",
+    "dep:lance-graph-xlog",
+]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -68,6 +76,14 @@ tracing = "0.1"
 uuid = { version = "1.20.0", features = ["v4", "v5", "v7"] }
 lance-graph-quack = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
 lance-graph-mask-risc = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+# Feature `lanes`: rollout reads in lance-graph's identity[index] shape (#2160):
+# positions under a sealed frame, lanes read in place through a VRL recipe
+# (#2177, #2178), groups as an xlog cube. None of these crates links lance.
+lance-graph-contract = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-dt64 = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-intake = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-vrl = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-xlog = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
 
 [dev-dependencies]
 # Snapshotting recorder so tests can assert which metric series an operation
@@ -75,6 +91,10 @@ lance-graph-mask-risc = { git = "https://github.com/AdaWorldAPI/lance-graph", br
 metrics-util = { version = "0.19", default-features = false, features = ["debugging"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util"] }
+# The in-memory exploration-loop probe (tests/loop_probe.rs, feature `lanes`):
+# the hot side's resident thoughts and the ACT-R arbitration.
+lance-graph-thought-git = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main" }
+lance-graph-act-r = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main" }
 
 [[example]]
 name = "annotation_column_update"

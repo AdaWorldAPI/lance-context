@@ -9,6 +9,8 @@ mod datagen_store;
 mod document_store;
 pub mod etcd;
 mod eval;
+#[cfg(feature = "lanes")]
+pub mod rollout_lanes;
 mod export;
 #[cfg(feature = "metrics")]
 pub mod flush_health;

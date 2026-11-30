@@ -39,3 +39,9 @@ lance-index-core = { path = "vendor/lance-index-core" }
 # Azure completion response-loss and singleton DELETE fixes; same object_store 0.14.2.
 # See vendor/lance-io/BACKPORT.md.
 object_store = { git = "https://github.com/beinan/arrow-rs-object-store", rev = "6e5253a3a9c0565c2b5b07ea304023d23422f8a1" }
+
+# lance-graph-thought-git names `ndarray` by a path that escapes the lance-graph
+# checkout; from a git checkout that path resolves to nothing. Redirect it to
+# ndarray's own repository (the same source lance-graph-xlog uses).
+[patch."https://github.com/AdaWorldAPI/lance-graph"]
+ndarray = { git = "https://github.com/AdaWorldAPI/ndarray", branch = "master" }
