@@ -62,21 +62,32 @@ fn changed(r: &NodeRow, slot: usize, x: u8) -> [u8; 512] {
 /// row 1 alone. Both read the thought in place through `ThoughtTables::read`.
 fn e1(tt: &ThoughtTables<'_>, w0: &[NodeRow], t: Slot) -> bool {
     let row = tt.read(t, w0[1].key).unwrap();
-    row == row_bytes(&w0[1]) || row[5 * SLOT + 3] % 2 == 0
+    row == row_bytes(&w0[1]) || row[5 * SLOT + 3].is_multiple_of(2)
 }
 
 fn e2(tt: &ThoughtTables<'_>, w0: &[NodeRow], t: Slot) -> bool {
     tt.read(t, w0[1].key).unwrap() == row_bytes(&w0[1])
 }
 
-fn grade(problem: &str, rollout: &str, seq: i32, grader: Option<&str>, reward: f32) -> RolloutRecord {
+fn grade(
+    problem: &str,
+    rollout: &str,
+    seq: i32,
+    grader: Option<&str>,
+    reward: f32,
+) -> RolloutRecord {
     RolloutRecord {
         id: format!("{problem}/{rollout}/{seq}"),
         rollout_id: rollout.to_owned(),
         problem_id: problem.to_owned(),
         dataset: None,
         sequence_order: seq,
-        role: if grader.is_some() { ROLE_GRADE } else { ROLE_ASSISTANT }.to_owned(),
+        role: if grader.is_some() {
+            ROLE_GRADE
+        } else {
+            ROLE_ASSISTANT
+        }
+        .to_owned(),
         created_at: Utc.timestamp_micros(1_700_000_000_000_000).unwrap(),
         content: None,
         content_type: "text/plain".to_owned(),
@@ -124,7 +135,10 @@ fn reward_of(accepted: bool) -> f32 {
     }
 }
 
-fn split(verdicts: &[(u32, u32, bool)]) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
+/// (thought, evaluator) pairs, one relation of the cube.
+type Pairs = Vec<(u32, u32)>;
+
+fn split(verdicts: &[(u32, u32, bool)]) -> (Pairs, Pairs) {
     let pick = |want: bool| {
         verdicts
             .iter()
@@ -143,9 +157,12 @@ fn hot_cycle(w0: &[NodeRow], tt: &mut ThoughtTables<'_>) -> Hot {
         let table = tt.open_table().unwrap();
         tt.place(thought(i), Placement::Table(table)).unwrap();
     }
-    tt.write(thought(1), w0[1].key, 1, &changed(&w0[1], 5, 0x02)).unwrap();
-    tt.write(thought(2), w0[2].key, 1, &changed(&w0[2], 6, 0x10)).unwrap();
-    tt.write(thought(3), w0[1].key, 1, &changed(&w0[1], 5, 0x01)).unwrap();
+    tt.write(thought(1), w0[1].key, 1, &changed(&w0[1], 5, 0x02))
+        .unwrap();
+    tt.write(thought(2), w0[2].key, 1, &changed(&w0[2], 6, 0x10))
+        .unwrap();
+    tt.write(thought(3), w0[1].key, 1, &changed(&w0[1], 5, 0x01))
+        .unwrap();
 
     let mut verdicts = Vec::new();
     for i in 1..=3u8 {
@@ -180,7 +197,10 @@ fn hot_cycle(w0: &[NodeRow], tt: &mut ThoughtTables<'_>) -> Hot {
         thought_address: 1,
         witness_version: 2,
     };
-    assert!(!witness_matches(&decision, moved), "a moved W0 must not admit the proposal");
+    assert!(
+        !witness_matches(&decision, moved),
+        "a moved W0 must not admit the proposal"
+    );
     let chosen = u8::try_from(decision.rule_id).unwrap();
     Hot { verdicts, chosen }
 }
@@ -191,7 +211,10 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
     let alloc = AlphaAllocation::over(&w0);
     let mut tt = ThoughtTables::over(&alloc, 1);
     let hot = hot_cycle(&w0, &mut tt);
-    assert_eq!(hot.chosen, 2, "only thought 2 is accepted by both evaluators");
+    assert_eq!(
+        hot.chosen, 2,
+        "only thought 2 is accepted by both evaluators"
+    );
 
     // Land in memory: the chosen thought's rows become the next W0. The
     // prediction error is what the next W0 reads differently from the
@@ -206,11 +229,17 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
         .iter()
         .map(|r| {
             let t = tt.read(thought(hot.chosen), r.key).unwrap();
-            (0..32).filter(|s| row_bytes(r)[s * SLOT..(s + 1) * SLOT] != t[s * SLOT..(s + 1) * SLOT]).count() as u32
+            (0..32)
+                .filter(|s| row_bytes(r)[s * SLOT..(s + 1) * SLOT] != t[s * SLOT..(s + 1) * SLOT])
+                .count() as u32
         })
         .sum();
     assert_eq!(prediction_error, 0);
-    assert_ne!(row_bytes(&next_w0[2]), row_bytes(&w0[2]), "the land changed W0");
+    assert_ne!(
+        row_bytes(&next_w0[2]),
+        row_bytes(&w0[2]),
+        "the land changed W0"
+    );
 
     // Hot disagreement, through the cube.
     let hot_v: Vec<(u32, u32, bool)> = hot
@@ -227,9 +256,21 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
     let name = |t: u8| format!("t{t}");
     let mut records = Vec::new();
     for &(t, e, a) in &hot.verdicts {
-        records.push(grade(DECISION, &name(t), 1, Some(&format!("e{e}")), reward_of(a)));
+        records.push(grade(
+            DECISION,
+            &name(t),
+            1,
+            Some(&format!("e{e}")),
+            reward_of(a),
+        ));
     }
-    records.push(grade(DECISION, &name(hot.chosen), 2, None, prediction_error as f32));
+    records.push(grade(
+        DECISION,
+        &name(hot.chosen),
+        2,
+        None,
+        prediction_error as f32,
+    ));
     records.push(grade("w0-v0", "t9", 1, Some("e101"), ACCEPT));
     records.push(grade("w0-v0", "t9", 1, Some("e102"), REJECT));
     let lanes = RolloutLanes::land("rollouts", &records).unwrap();
@@ -237,7 +278,10 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
     // Cold read: the group, then the same cube over the table's own codes.
     let group = lanes.group(DECISION).unwrap();
     assert_eq!(group.len(), 7, "six grades and the land row");
-    assert!(group.len() < lanes.len(), "the group read must exclude the other decision");
+    assert!(
+        group.len() < lanes.len(),
+        "the group read must exclude the other decision"
+    );
     let codes = group.verdict_codes();
     let mut graders: Vec<u32> = codes.iter().map(|c| c.1).collect();
     graders.sort_unstable();
@@ -249,11 +293,12 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
         .map(|&(t, e, r)| (t, 1000 + e, r > 0))
         .collect();
     let (acc, rej) = split(&cold_v);
-    let cold_disagree: Vec<String> = disagreements(&acc, &rej, 1000 + graders[0], 1000 + graders[1])
-        .unwrap()
-        .into_iter()
-        .map(|c| group.rollout_of(c).unwrap())
-        .collect();
+    let cold_disagree: Vec<String> =
+        disagreements(&acc, &rej, 1000 + graders[0], 1000 + graders[1])
+            .unwrap()
+            .into_iter()
+            .map(|c| group.rollout_of(c).unwrap())
+            .collect();
     assert_eq!(cold_disagree, [name(1)], "cold disagreement equals hot");
 
     // Every hot verdict reads back with its reward, cell for cell.
@@ -278,7 +323,14 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
 /// FAILS IF: the disagreement fires when the evaluators agree.
 #[test]
 fn identical_verdicts_give_no_disagreement() {
-    let v = [(1, E1, true), (1, E2, true), (2, E1, false), (2, E2, false), (3, E1, true), (3, E2, true)];
+    let v = [
+        (1, E1, true),
+        (1, E2, true),
+        (2, E1, false),
+        (2, E2, false),
+        (3, E1, true),
+        (3, E2, true),
+    ];
     let (acc, rej) = split(&v);
     assert!(disagreements(&acc, &rej, E1, E2).unwrap().is_empty());
 }

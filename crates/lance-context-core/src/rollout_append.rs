@@ -969,7 +969,11 @@ pub async fn stage_with_options(
                     col(&options.key_column)
                         .in_list(chunk.iter().map(|id| lit(id.clone())).collect(), false),
                 );
-                scanner.try_into_stream().await?.try_collect::<Vec<_>>().await?
+                scanner
+                    .try_into_stream()
+                    .await?
+                    .try_collect::<Vec<_>>()
+                    .await?
             };
             for batch in found {
                 let column = batch

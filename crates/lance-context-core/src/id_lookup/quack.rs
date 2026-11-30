@@ -23,12 +23,12 @@ use arrow_array::{Array, LargeStringArray, RecordBatch, StringArray, UInt64Array
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use lance::{Dataset, Error as LanceError, Result as LanceResult};
-use lance_io::object_store::ObjectStore;
 use lance_context_api::schema_spec::ID_COLUMN;
 use lance_graph_mask_risc::{
     execute_into, words_for, Foreign, LaneRef, Out, Planes, Scratch, Value,
 };
 use lance_graph_quack::{lower, Agg, Cmp, Col, Filter, Query};
+use lance_io::object_store::ObjectStore;
 
 use super::{IdLookup, IdLookupView};
 
@@ -287,6 +287,7 @@ pub(crate) mod tests_support {
         let lane = IdLane {
             uri: String::new(),
             version: 0,
+            store: Weak::new(),
             keys: keys.to_vec(),
             row_ids: row_ids.to_vec(),
         };
