@@ -1,0 +1,5 @@
+[toolchain]
+# Bump explicitly, with the gates green. The vendored lance-io clippy run in
+# rust-test.yml keeps its own pinned lint toolchain for unchanged upstream code.
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
