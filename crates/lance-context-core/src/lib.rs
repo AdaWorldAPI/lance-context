@@ -9,6 +9,8 @@ mod datagen_store;
 mod document_store;
 pub mod etcd;
 mod eval;
+#[cfg(feature = "explore")]
+pub mod exploration;
 mod export;
 #[cfg(feature = "metrics")]
 pub mod flush_health;
