@@ -36,7 +36,7 @@ lanes = [
 ]
 # The exploration harness (H1): judgements keyed to (thought, generation, W0
 # version), stale-refused, with a NARS truth evaluator.
-explore = ["lanes", "dep:lance-graph-thought-git"]
+explore = ["lanes", "dep:lance-graph-thought-git", "dep:lance-graph-act-r"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -90,6 +90,8 @@ lance-graph-xlog = { git = "https://github.com/AdaWorldAPI/lance-graph", branch 
 # Feature `explore`: the exploration harness's judgements over resident
 # thoughts (H1). Thought-git's slots key every judgement.
 lance-graph-thought-git = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+# Feature `explore`, H2: ACT-R arbitration over judged thoughts.
+lance-graph-act-r = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
 
 [dev-dependencies]
 # Snapshotting recorder so tests can assert which metric series an operation

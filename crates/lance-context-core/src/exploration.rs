@@ -12,6 +12,15 @@
 //! refuses one made against another W0. This is the rule ACT-R's
 //! `StaleCandidate` applies to a whole batch.
 //!
+//! A slot is not a thought's identity: a slot is reused once its thought is
+//! freed. [`ThoughtEventId`] is the durable identity the cold record keeps;
+//! slot and generation stay on the hot side.
+//!
+//! H2 bridges judgements to ACT-R: [`candidates`] turns one evaluator's
+//! verdicts into ACT-R candidates evaluated at the cycle's W0, and
+//! [`propose`] arbitrates them at the current W0. A batch judged against
+//! another W0 is refused whole (ACT-R's `StaleCandidate`).
+//!
 //! H1 has one evaluator, [`nars_evidence`]: NARS truth from evidence counts,
 //! `f = w⁺ / w`, `c = w / (w + 1)`, fused with `NarsTruth::revision`. The
 //! syllogism truth functions (deduction, induction, abduction) live in
@@ -20,10 +29,43 @@
 
 use std::time::Instant;
 
+use lance_graph_act_r::{arbitrate, Candidate, Decision, Refusal as ActRefusal, Snapshot};
 use lance_graph_contract::alpha::AlphaAddr;
 use lance_graph_contract::exploration::NarsTruth;
 use lance_graph_thought_git::slots::{Slot, SlotPool};
 use lance_graph_thought_git::spaces::ThoughtTables;
+
+/// The durable identity of a thought: the W0 version it was branched over
+/// and the caller's thought number. Unlike a [`Slot`], it survives the slot
+/// being freed and reused; the cold record keys a thought by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ThoughtEventId {
+    pub w0_version: u64,
+    pub thought: u32,
+}
+
+impl ThoughtEventId {
+    /// The durable identity of the thought now in `slot`: its thought number
+    /// as the pool holds it, never the slot index.
+    ///
+    /// # Errors
+    /// [`JudgeRefusal::StaleThought`] when the slot no longer holds that thought.
+    pub fn of(pool: &SlotPool, slot: Slot, w0_version: u64) -> Result<Self, JudgeRefusal> {
+        let thought = pool
+            .thought(slot)
+            .map_err(|_| JudgeRefusal::StaleThought(slot))?;
+        Ok(Self {
+            w0_version,
+            thought,
+        })
+    }
+
+    /// The rollout id the cold record stores for this thought.
+    #[must_use]
+    pub fn rollout_id(&self) -> String {
+        format!("thought:{}:{}", self.w0_version, self.thought)
+    }
+}
 
 /// An evaluator's id. Ids are the caller's; the harness only compares them.
 pub type EvaluatorId = u32;
@@ -215,4 +257,91 @@ pub fn nars_evidence(
         verdict,
         cost_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
     }
+}
+
+/// The address ACT-R snapshots name: thought 0, the W0 every thought of the
+/// cycle is branched over.
+pub const W0_ADDRESS: u128 = 0;
+
+/// The ACT-R snapshot of the W0 at `w0_version`.
+#[must_use]
+pub fn snapshot(w0_version: u64) -> Snapshot {
+    Snapshot {
+        thought_address: W0_ADDRESS,
+        witness_version: w0_version,
+    }
+}
+
+/// Why no proposal came out of a cycle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProposeRefusal {
+    /// A judgement could not be read (stale thought, or missing).
+    Judge(JudgeRefusal),
+    /// ACT-R refused the batch (stale candidate, no eligible thought, bad score).
+    Arbitration(ActRefusal),
+}
+
+/// One ACT-R candidate per thought, from `evaluator`'s verdicts, evaluated at
+/// the cycle's W0. A thought is eligible when its verdict is a truth whose
+/// expectation is above one half; its utility is that expectation and its
+/// activation the confidence. The rule id is the thought number.
+///
+/// # Errors
+/// The first [`JudgeRefusal`] of a thought whose judgement cannot be read.
+pub fn candidates(
+    book: &Judgements,
+    pool: &SlotPool,
+    evaluator: EvaluatorId,
+    thoughts: &[(Slot, ThoughtEventId)],
+) -> Result<Vec<Candidate>, JudgeRefusal> {
+    let at = snapshot(book.w0_version());
+    thoughts
+        .iter()
+        .map(|&(slot, event)| {
+            let verdict = book.read(pool, slot, evaluator)?;
+            let (eligible, utility, activation) = match verdict {
+                Verdict::Truth {
+                    frequency,
+                    confidence,
+                } => {
+                    let e = NarsTruth::new(frequency, confidence).expectation();
+                    (e > 0.5, e, confidence)
+                }
+                Verdict::Refused(_) => (false, 0.0, 0.0),
+            };
+            Ok(Candidate {
+                rule_id: u64::from(event.thought),
+                eligible,
+                utility,
+                activation,
+                evaluated_at: at,
+            })
+        })
+        .collect()
+}
+
+/// Arbitrate the cycle's thoughts at the W0 that is current now. The
+/// decision is a proposal, never an admission: the gate decides.
+///
+/// # Errors
+/// [`ProposeRefusal::Judge`] for an unreadable judgement;
+/// [`ProposeRefusal::Arbitration`] when ACT-R refuses, including every
+/// candidate of a batch judged against another W0 than `current_w0`.
+pub fn propose(
+    book: &Judgements,
+    pool: &SlotPool,
+    evaluator: EvaluatorId,
+    thoughts: &[(Slot, ThoughtEventId)],
+    current_w0: u64,
+) -> Result<(Decision, ThoughtEventId), ProposeRefusal> {
+    let batch = candidates(book, pool, evaluator, thoughts).map_err(ProposeRefusal::Judge)?;
+    let decision = arbitrate(snapshot(current_w0), &batch).map_err(ProposeRefusal::Arbitration)?;
+    let event = thoughts
+        .iter()
+        .map(|&(_, e)| e)
+        .find(|e| u64::from(e.thought) == decision.rule_id)
+        .ok_or(ProposeRefusal::Arbitration(
+            ActRefusal::NoEligibleProduction,
+        ))?;
+    Ok((decision, event))
 }

@@ -10,15 +10,16 @@
 //! the same cube for the disagreement. No DataFusion, no JSON.
 //!
 //! The falsifier: the cold read must answer what the hot side computed.
-#![cfg(feature = "lanes")]
+#![cfg(feature = "explore")]
 
 use chrono::{TimeZone, Utc};
+use lance_context_core::exploration::ThoughtEventId;
 use lance_context_core::rollout_lanes::{disagreements, Grade, LanesRefusal, RolloutLanes};
 use lance_context_core::{RolloutRecord, ROLE_ASSISTANT, ROLE_GRADE};
 use lance_graph_act_r::{arbitrate, witness_matches, Candidate, Refusal as ActRefusal, Snapshot};
 use lance_graph_contract::alpha::AlphaAllocation;
 use lance_graph_contract::canonical_node::{EdgeBlock, NodeGuid, NodeRow, TailVariant};
-use lance_graph_thought_git::slots::Slot;
+use lance_graph_thought_git::slots::{Eviction, Slot, SlotPool};
 use lance_graph_thought_git::spaces::{row_bytes, Placement, ThoughtTables, SLOT};
 
 const E1: u32 = 101;
@@ -27,6 +28,17 @@ const ACCEPT: f32 = 1.0;
 const REJECT: f32 = -0.5;
 /// The decision's group key: one sealed W0 and its question.
 const DECISION: &str = "w0-v1";
+const W0_VERSION: u64 = 1;
+
+/// The durable identity of the thought in slot `index`: thought numbers are
+/// 100 + the slot the cycle branched it into. The cold record stores this,
+/// never the slot.
+fn event(index: u8) -> ThoughtEventId {
+    ThoughtEventId {
+        w0_version: W0_VERSION,
+        thought: 100 + u32::from(index),
+    }
+}
 
 fn base(n: u32) -> Vec<NodeRow> {
     (0..n)
@@ -210,6 +222,12 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
     let w0 = base(4);
     let alloc = AlphaAllocation::over(&w0);
     let mut tt = ThoughtTables::over(&alloc, 1);
+    // The slot pool issues the slots the cycle's thoughts live in.
+    let mut pool = SlotPool::new(Eviction::Fifo);
+    for i in 1..=3u8 {
+        let (slot, _) = pool.branch(event(i).thought, None).unwrap();
+        assert_eq!(slot, thought(i));
+    }
     let hot = hot_cycle(&w0, &mut tt);
     assert_eq!(
         hot.chosen, 2,
@@ -253,7 +271,7 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
 
     // Write the cycle as one GRPO group, plus an older decision the group
     // read must leave out.
-    let name = |t: u8| format!("t{t}");
+    let name = |t: u8| event(t).rollout_id();
     let mut records = Vec::new();
     for &(t, e, a) in &hot.verdicts {
         records.push(grade(
@@ -318,6 +336,31 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
         sequence_order: 2,
         reward_milli: Some(0),
     }));
+
+    // The cold record keys thoughts by their durable id, so reusing a slot
+    // does not move a record onto the new thought. Thought 1 is discarded
+    // and its slot goes to a new thought; the record still names thought 1.
+    let old = ThoughtEventId::of(&pool, thought(1), W0_VERSION).unwrap();
+    assert_eq!(old, event(1), "the pool's thought number, not the slot");
+    tt.discard(thought(1)).unwrap();
+    pool.free(thought(1)).unwrap();
+    let (reused, _) = pool.branch(200, None).unwrap();
+    assert_eq!(reused.index, 1, "the slot is reused");
+    assert_ne!(reused, thought(1), "under a new generation");
+    let newcomer = ThoughtEventId::of(&pool, reused, W0_VERSION).unwrap();
+    assert_ne!(newcomer, old, "a reused slot is a new thought");
+    assert_ne!(newcomer.rollout_id(), name(1));
+    assert_eq!(
+        lanes
+            .group(DECISION)
+            .unwrap()
+            .grades()
+            .iter()
+            .filter(|g| g.rollout_id == name(1))
+            .count(),
+        2,
+        "the record still holds thought 1's two grades"
+    );
 }
 
 /// FAILS IF: the disagreement fires when the evaluators agree.
