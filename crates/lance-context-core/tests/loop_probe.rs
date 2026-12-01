@@ -13,10 +13,11 @@
 #![cfg(feature = "explore")]
 
 use chrono::{TimeZone, Utc};
-use lance_context_core::exploration::ThoughtEventId;
 use lance_context_core::rollout_lanes::{disagreements, Grade, LanesRefusal, RolloutLanes};
 use lance_context_core::{RolloutRecord, ROLE_ASSISTANT, ROLE_GRADE};
-use lance_graph_act_r::{arbitrate, witness_matches, Candidate, Refusal as ActRefusal, Snapshot};
+use lance_graph_act_r::{
+    arbitrate, witness_matches, Lanes, Refusal as ActRefusal, Snapshot, LANES,
+};
 use lance_graph_contract::alpha::AlphaAllocation;
 use lance_graph_contract::canonical_node::{EdgeBlock, NodeGuid, NodeRow, TailVariant};
 use lance_graph_thought_git::slots::{Eviction, Slot, SlotPool};
@@ -30,14 +31,12 @@ const REJECT: f32 = -0.5;
 const DECISION: &str = "w0-v1";
 const W0_VERSION: u64 = 1;
 
-/// The durable identity of the thought in slot `index`: thought numbers are
-/// 100 + the slot the cycle branched it into. The cold record stores this,
-/// never the slot.
-fn event(index: u8) -> ThoughtEventId {
-    ThoughtEventId {
-        w0_version: W0_VERSION,
-        thought: 100 + u32::from(index),
-    }
+/// The cold record's key for the thought at W `w`, landed from the W0 at
+/// `W0_VERSION`. A thought has no id of its own: on the hot side it is its W
+/// coordinate. This spelling exists only at the wire, because the cold
+/// record's upstream schema keys a rollout by a string.
+fn landed_key(w: u8) -> String {
+    format!("w0-v{W0_VERSION}/w{w}")
 }
 
 fn base(n: u32) -> Vec<NodeRow> {
@@ -190,19 +189,30 @@ fn hot_cycle(w0: &[NodeRow], tt: &mut ThoughtTables<'_>) -> Hot {
         thought_address: 1,
         witness_version: 1,
     };
-    let candidates: Vec<Candidate> = (1..=3u8)
-        .map(|i| {
-            let mine: Vec<bool> = verdicts.iter().filter(|v| v.0 == i).map(|v| v.2).collect();
-            Candidate {
-                rule_id: u64::from(i),
-                eligible: mine.iter().all(|&a| a),
-                utility: mine.iter().map(|&a| reward_of(a)).sum(),
-                activation: 0.0,
-                evaluated_at: now,
-            }
-        })
-        .collect();
-    let decision = arbitrate(now, &candidates).unwrap();
+    // One lane per thought, at its W: the candidates are a mask over W.
+    let mut utility = [0f32; LANES];
+    let activation = [0f32; LANES];
+    let (mut present, mut eligible) = (0u64, 0u64);
+    for i in 1..=3u8 {
+        let mine = || verdicts.iter().filter(|v| v.0 == i).map(|v| v.2);
+        present |= 1 << i;
+        if mine().all(|a| a) {
+            eligible |= 1 << i;
+        }
+        utility[usize::from(i)] = mine().map(reward_of).sum();
+    }
+    let decision = arbitrate(
+        now,
+        &Lanes {
+            present,
+            eligible,
+            evaluated_at: now,
+            evaluated: present,
+            utility: &utility,
+            activation: &activation,
+        },
+    )
+    .unwrap();
     // The gate: the proposal must still refer to the W0 it was judged on.
     assert!(witness_matches(&decision, now));
     let moved = Snapshot {
@@ -213,7 +223,7 @@ fn hot_cycle(w0: &[NodeRow], tt: &mut ThoughtTables<'_>) -> Hot {
         !witness_matches(&decision, moved),
         "a moved W0 must not admit the proposal"
     );
-    let chosen = u8::try_from(decision.rule_id).unwrap();
+    let chosen = decision.lane;
     Hot { verdicts, chosen }
 }
 
@@ -225,7 +235,7 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
     // The slot pool issues the slots the cycle's thoughts live in.
     let mut pool = SlotPool::new(Eviction::Fifo);
     for i in 1..=3u8 {
-        let (slot, _) = pool.branch(event(i).thought, None).unwrap();
+        let (slot, _) = pool.branch(100 + u32::from(i), None).unwrap();
         assert_eq!(slot, thought(i));
     }
     let hot = hot_cycle(&w0, &mut tt);
@@ -271,7 +281,7 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
 
     // Write the cycle as one GRPO group, plus an older decision the group
     // read must leave out.
-    let name = |t: u8| event(t).rollout_id();
+    let name = landed_key;
     let mut records = Vec::new();
     for &(t, e, a) in &hot.verdicts {
         records.push(grade(
@@ -337,19 +347,15 @@ fn one_cycle_reads_back_cold_as_it_was_computed_hot() {
         reward_milli: Some(0),
     }));
 
-    // The cold record keys thoughts by their durable id, so reusing a slot
-    // does not move a record onto the new thought. Thought 1 is discarded
-    // and its slot goes to a new thought; the record still names thought 1.
-    let old = ThoughtEventId::of(&pool, thought(1), W0_VERSION).unwrap();
-    assert_eq!(old, event(1), "the pool's thought number, not the slot");
+    // The cold record was written at land time, under the W0 it was judged
+    // on. Reusing W1 for a new thought does not move a record onto it:
+    // thought 1 is discarded, W1 goes to a new thought under a new
+    // generation, and the record still holds what was landed.
     tt.discard(thought(1)).unwrap();
     pool.free(thought(1)).unwrap();
     let (reused, _) = pool.branch(200, None).unwrap();
     assert_eq!(reused.index, 1, "the slot is reused");
     assert_ne!(reused, thought(1), "under a new generation");
-    let newcomer = ThoughtEventId::of(&pool, reused, W0_VERSION).unwrap();
-    assert_ne!(newcomer, old, "a reused slot is a new thought");
-    assert_ne!(newcomer.rollout_id(), name(1));
     assert_eq!(
         lanes
             .group(DECISION)
@@ -385,20 +391,24 @@ fn a_candidate_judged_on_another_w0_refuses_the_batch() {
         thought_address: 1,
         witness_version: 2,
     };
-    let stale = Candidate {
-        rule_id: 2,
-        eligible: true,
-        utility: 2.0,
-        activation: 0.0,
+    let mut utility = [0f32; LANES];
+    utility[2] = 2.0;
+    let activation = [0f32; LANES];
+    let stale = Lanes {
+        present: 1 << 2,
+        eligible: 1 << 2,
         evaluated_at: Snapshot {
             thought_address: 1,
             witness_version: 1,
         },
+        evaluated: 1 << 2,
+        utility: &utility,
+        activation: &activation,
     };
-    assert!(matches!(
-        arbitrate(now, &[stale]),
-        Err(ActRefusal::StaleCandidate { .. })
-    ));
+    assert_eq!(
+        arbitrate(now, &stale),
+        Err(ActRefusal::StaleCandidate { lane: 2 })
+    );
 }
 
 /// FAILS IF: a group key that would change the recipe's source is accepted.

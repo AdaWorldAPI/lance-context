@@ -1200,6 +1200,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "causal-edge"
+version = "0.2.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4154,6 +4159,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "causal-edge",
  "chrono",
  "clap",
  "datafusion",
@@ -4558,12 +4564,12 @@ dependencies = [
 [[package]]
 name = "lance-graph-act-r"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 
 [[package]]
 name = "lance-graph-contract"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "glob",
  "serde",
@@ -4573,7 +4579,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-dt64"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "lance-graph-contract",
 ]
@@ -4581,7 +4587,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-intake"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "lance-graph-contract",
  "lance-graph-dt64",
@@ -4593,7 +4599,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-mask-risc"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "ndarray 0.17.2",
 ]
@@ -4601,7 +4607,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-pg-row"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "lance-graph-contract",
  "lance-graph-dt64",
@@ -4612,7 +4618,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-quack"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "lance-graph-contract",
  "lance-graph-mask-risc",
@@ -4621,7 +4627,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-thought-git"
 version = "0.0.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "lance-graph-contract",
  "ndarray 0.17.2",
@@ -4630,7 +4636,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-vrl"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "lance-graph-contract",
  "lance-graph-dt64",
@@ -4640,7 +4646,7 @@ dependencies = [
 [[package]]
 name = "lance-graph-xlog"
 version = "0.1.0"
-source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#8b66fab5693dd85904bc235efb5168f21ef38388"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
 dependencies = [
  "lance-graph-contract",
  "lance-graph-dt64",

@@ -1,15 +1,16 @@
-//! H2 of the exploration harness: judged thoughts become ACT-R candidates,
-//! ACT-R proposes one, and a batch judged against another W0 is refused
-//! whole. A proposal is never an admission.
+//! H2 of the exploration harness: one evaluator's verdicts are a register of
+//! CE64 words over W. Certification decides; ACT-R only orders the
+//! uncertified hypotheses. A register judged against another W0, or holding
+//! a thought that is gone, is refused whole.
 #![cfg(feature = "explore")]
 
 use lance_context_core::exploration::{
-    candidates, nars_evidence, propose, snapshot, JudgeRefusal, JudgementKey, Judgements,
-    ProposeRefusal, ThoughtEventId,
+    nars_evidence, snapshot, JudgeRefusal, Reason, SelectRefusal, Selection, Verdict, Verdicts,
 };
 use lance_graph_act_r::{witness_matches, Refusal as ActRefusal};
 use lance_graph_contract::alpha::{AlphaAddr, AlphaAllocation};
 use lance_graph_contract::canonical_node::{EdgeBlock, NodeGuid, NodeRow, TailVariant};
+use lance_graph_contract::epistemic_state5::Certification3;
 use lance_graph_thought_git::slots::{Eviction, Slot, SlotPool};
 use lance_graph_thought_git::spaces::{row_bytes, Placement, ThoughtTables, SLOT};
 
@@ -43,100 +44,160 @@ fn evidence(w0: &[u8; 512], row: &[u8; 512]) -> Option<bool> {
     (w0[AT] != row[AT]).then(|| row[AT].is_multiple_of(2))
 }
 
-/// Three thoughts judged by NARS over one W0:
-/// - thought 101: three supporting changes, f = 1, c = 0.75, expectation 0.875;
-/// - thought 102: two supporting, one contradicting, expectation 0.625;
-/// - thought 103: two contradicting, expectation below one half (ineligible).
+/// Three thoughts judged by NARS over one W0, at W 1, 2 and 3:
+/// - W1: three supporting changes, f = 1, c = 0.75, expectation 0.875;
+/// - W2: two supporting, one contradicting, expectation 0.625;
+/// - W3: two contradicting, expectation below one half (ineligible).
 struct Cycle {
     pool: SlotPool,
-    book: Judgements,
-    thoughts: Vec<(Slot, ThoughtEventId)>,
+    book: Verdicts,
+    slots: [Slot; 3],
 }
 
 fn cycle(w0: &[NodeRow]) -> Cycle {
     let alloc = AlphaAllocation::over(w0);
     let mut tt = ThoughtTables::over(&alloc, 1);
     let mut pool = SlotPool::new(Eviction::Fifo);
-    let plan: [(u32, &[(usize, u8)]); 3] = [
-        (101, &[(0, 0x40), (1, 0x42), (2, 0x44)]),
-        (102, &[(0, 0x40), (1, 0x42), (2, 0x41)]),
-        (103, &[(0, 0x41), (1, 0x43)]),
+    let plan: [&[(usize, u8)]; 3] = [
+        &[(0, 0x40), (1, 0x42), (2, 0x44)],
+        &[(0, 0x40), (1, 0x42), (2, 0x41)],
+        &[(0, 0x41), (1, 0x43)],
     ];
-    let mut thoughts = Vec::new();
-    for (number, writes) in plan {
-        let (slot, _) = pool.branch(number, None).unwrap();
+    let addrs: Vec<AlphaAddr> = w0.iter().map(|r| r.key).collect();
+    let lookup = |addr: AlphaAddr| w0.iter().find(|r| r.key == addr).map(row_bytes);
+    let mut book = Verdicts::over(W0_VERSION, NARS);
+    let mut slots = [Slot {
+        index: 0,
+        generation: 0,
+    }; 3];
+    for (k, writes) in plan.into_iter().enumerate() {
+        let (slot, _) = pool.branch(k as u32, None).unwrap();
         let table = tt.open_table().unwrap();
         tt.place(slot, Placement::Table(table)).unwrap();
         for &(row, v) in writes {
             tt.write(slot, w0[row].key, 1, &with(&w0[row], v)).unwrap();
         }
-        thoughts.push((
-            slot,
-            ThoughtEventId {
-                w0_version: W0_VERSION,
-                thought: number,
-            },
-        ));
+        let (verdict, _) = nars_evidence(&tt, lookup, slot, &addrs, None, evidence);
+        book.record(slot, W0_VERSION, verdict).unwrap();
+        slots[k] = slot;
     }
-    let addrs: Vec<AlphaAddr> = w0.iter().map(|r| r.key).collect();
-    let lookup = |addr: AlphaAddr| w0.iter().find(|r| r.key == addr).map(row_bytes);
-    let mut book = Judgements::over(W0_VERSION);
-    for &(slot, _) in &thoughts {
-        let key = JudgementKey {
-            thought: slot,
-            w0_version: W0_VERSION,
-            evaluator: NARS,
-        };
-        book.record(nars_evidence(&tt, lookup, key, &addrs, None, evidence))
-            .unwrap();
-    }
-    Cycle {
-        pool,
-        book,
-        thoughts,
-    }
+    Cycle { pool, book, slots }
 }
 
-/// FAILS IF: ACT-R does not choose the thought with the highest expectation,
-/// an ineligible thought is chosen, or the decision maps to the wrong thought.
+/// FAILS IF: the word does not carry the thought's W, or the truth is not
+/// the evidence's within the register's 1/255 quantization.
 #[test]
-fn the_best_judged_thought_is_proposed() {
+fn each_verdict_is_a_ce64_word_at_its_w() {
     let w0 = base(4);
     let c = cycle(&w0);
-    let batch = candidates(&c.book, &c.pool, NARS, &c.thoughts).unwrap();
-    assert_eq!(
-        batch.iter().map(|b| b.eligible).collect::<Vec<_>>(),
-        [true, true, false]
-    );
-    assert!(
-        (batch[0].utility - 0.875).abs() < 1e-6,
-        "{}",
-        batch[0].utility
-    );
-    assert!(
-        (batch[1].utility - 0.625).abs() < 1e-6,
-        "{}",
-        batch[1].utility
-    );
+    assert_eq!(c.book.judged(), 0b1110);
+    for (k, &slot) in c.slots.iter().enumerate() {
+        let word = c.book.word(slot.index).unwrap();
+        assert_eq!(word.w_slot(), slot.index, "lane {k}");
+    }
+    let Verdict::Truth {
+        frequency,
+        confidence,
+    } = c.book.read(&c.pool, c.slots[0]).unwrap()
+    else {
+        panic!("a truth");
+    };
+    assert!((frequency - 1.0).abs() <= 1.0 / 255.0, "{frequency}");
+    assert!((confidence - 0.75).abs() <= 1.0 / 255.0, "{confidence}");
+    // Absent is not zero: an unjudged lane has no word at all.
+    assert_eq!(c.book.word(4), None);
+}
 
-    let (decision, chosen) = propose(&c.book, &c.pool, NARS, &c.thoughts, W0_VERSION).unwrap();
-    assert_eq!(chosen.thought, 101);
-    assert_eq!(chosen.rollout_id(), "thought:1:101");
+/// FAILS IF: with nothing certified, ACT-R does not name the hypothesis with
+/// the highest expectation, or names an ineligible one.
+#[test]
+fn nothing_certified_names_the_hypothesis_to_verify_next() {
+    let w0 = base(4);
+    let c = cycle(&w0);
+    let Selection::VerifyNext(decision) = c
+        .book
+        .select(&c.pool, Certification3::Causes, W0_VERSION)
+        .unwrap()
+    else {
+        panic!("nothing is certified yet");
+    };
+    assert_eq!(decision.lane, c.slots[0].index);
     // A proposal names its W0 and nothing more: the gate re-checks it.
     assert!(witness_matches(&decision, snapshot(W0_VERSION)));
     assert!(!witness_matches(&decision, snapshot(W0_VERSION + 1)));
 }
 
-/// FAILS IF: a batch judged against W0 v1 is arbitrated at W0 v2.
+/// FAILS IF: a certified thought is not the decision, or a ranking overrides
+/// certification (W2 has the lower expectation and is still the one chosen).
 #[test]
-fn a_batch_judged_against_another_w0_is_refused() {
+fn certification_replaces_the_ranking() {
+    let w0 = base(4);
+    let mut c = cycle(&w0);
+    c.book
+        .certify(&c.pool, c.slots[1], Certification3::Causes)
+        .unwrap();
+    assert_eq!(
+        c.book.certified(Certification3::Causes),
+        1 << c.slots[1].index
+    );
+    assert_eq!(
+        c.book
+            .select(&c.pool, Certification3::Causes, W0_VERSION)
+            .unwrap(),
+        Selection::Certified(c.slots[1].index)
+    );
+    // Certification changed only bits 61-63: truth and W are the same word.
+    let word = c.book.word(c.slots[1].index).unwrap();
+    assert_eq!(word.w_slot(), c.slots[1].index);
+    assert!((word.confidence() - 0.75).abs() <= 1.0 / 255.0);
+    // At another level nothing is certified.
+    assert_eq!(c.book.certified(Certification3::Supports), 0);
+}
+
+/// FAILS IF: two certified thoughts are ranked instead of reported.
+#[test]
+fn two_certified_thoughts_are_a_contradiction() {
+    let w0 = base(4);
+    let mut c = cycle(&w0);
+    for &s in &c.slots[..2] {
+        c.book.certify(&c.pool, s, Certification3::Causes).unwrap();
+    }
+    let both = (1 << c.slots[0].index) | (1 << c.slots[1].index);
+    assert_eq!(
+        c.book
+            .select(&c.pool, Certification3::Causes, W0_VERSION)
+            .unwrap(),
+        Selection::Contradiction(both)
+    );
+}
+
+/// FAILS IF: a refusal can be certified.
+#[test]
+fn a_refusal_has_nothing_to_certify() {
+    let mut pool = SlotPool::new(Eviction::Fifo);
+    let (slot, _) = pool.branch(1, None).unwrap();
+    let mut book = Verdicts::over(W0_VERSION, NARS);
+    book.record(slot, W0_VERSION, Verdict::Refused(Reason::NoEvidence))
+        .unwrap();
+    assert_eq!(
+        book.certify(&pool, slot, Certification3::Causes),
+        Err(JudgeRefusal::NothingToCertify)
+    );
+    assert_eq!(book.certified(Certification3::Open), 0);
+}
+
+/// FAILS IF: a register judged against W0 v1 is arbitrated at W0 v2.
+#[test]
+fn a_register_judged_against_another_w0_is_refused() {
     let w0 = base(4);
     let c = cycle(&w0);
-    let refused = propose(&c.book, &c.pool, NARS, &c.thoughts, W0_VERSION + 1);
+    let refused = c
+        .book
+        .select(&c.pool, Certification3::Causes, W0_VERSION + 1);
     assert!(
         matches!(
             refused,
-            Err(ProposeRefusal::Arbitration(
+            Err(SelectRefusal::Arbitration(
                 ActRefusal::StaleCandidate { .. }
             ))
         ),
@@ -144,30 +205,51 @@ fn a_batch_judged_against_another_w0_is_refused() {
     );
 }
 
-/// FAILS IF: a thought whose slot was reused still enters the batch.
+/// FAILS IF: a lane whose slot was reused still enters the selection.
 #[test]
-fn a_reused_slot_refuses_the_batch() {
+fn a_reused_slot_refuses_the_register() {
     let w0 = base(4);
     let mut c = cycle(&w0);
-    let (gone, _) = c.thoughts[1];
+    let gone = c.slots[1];
     c.pool.free(gone).unwrap();
     c.pool.branch(999, None).unwrap();
     assert_eq!(
-        propose(&c.book, &c.pool, NARS, &c.thoughts, W0_VERSION),
-        Err(ProposeRefusal::Judge(JudgeRefusal::StaleThought(gone)))
+        c.book.select(&c.pool, Certification3::Causes, W0_VERSION),
+        Err(SelectRefusal::Stale(gone))
     );
 }
 
-/// FAILS IF: ACT-R proposes when no thought is eligible.
+/// FAILS IF: ACT-R names a hypothesis when none is eligible.
 #[test]
-fn no_eligible_thought_proposes_nothing() {
-    let w0 = base(4);
-    let c = cycle(&w0);
-    let only_bad = &c.thoughts[2..];
+fn no_eligible_hypothesis_names_nothing() {
+    let mut pool = SlotPool::new(Eviction::Fifo);
+    let (slot, _) = pool.branch(1, None).unwrap();
+    let mut book = Verdicts::over(W0_VERSION, NARS);
+    book.record(
+        slot,
+        W0_VERSION,
+        Verdict::Truth {
+            frequency: 0.0,
+            confidence: 0.6,
+        },
+    )
+    .unwrap();
     assert_eq!(
-        propose(&c.book, &c.pool, NARS, only_bad, W0_VERSION).map(|(_, e)| e),
-        Err(ProposeRefusal::Arbitration(
-            ActRefusal::NoEligibleProduction
-        ))
+        book.select(&pool, Certification3::Causes, W0_VERSION),
+        Err(SelectRefusal::Arbitration(ActRefusal::NoEligibleProduction))
+    );
+}
+
+/// FAILS IF: slot index 0 (W0) is accepted as a thought.
+#[test]
+fn w0_is_never_a_thought_lane() {
+    let mut book = Verdicts::over(W0_VERSION, NARS);
+    let w0 = Slot {
+        index: 0,
+        generation: 0,
+    };
+    assert_eq!(
+        book.record(w0, W0_VERSION, Verdict::Refused(Reason::NoEvidence)),
+        Err(JudgeRefusal::NotALane(w0))
     );
 }
