@@ -1,83 +1,53 @@
-//! The exploration harness, H1: judgements over resident thoughts
-//! (feature `explore`).
+//! The exploration harness over the register (feature `explore`).
 //!
-//! An evaluator reads a thought where it lives (`ThoughtTables::read`) and
-//! writes a [`Judgement`]: a verdict keyed to the thought's slot, the slot's
-//! generation, and the W0 version the thought was branched over. It never
-//! writes state and never holds row bytes.
+//! A thought has no spelled id. Its identity is its W coordinate, the 6 W
+//! bits of the CausalEdge64 it runs in: 0 is W0 (the givens), 1..=63 the
+//! resident thoughts. One evaluator's verdicts are a register over W, in the
+//! #2160 shape `identity[index].key : identity[index].value`: index `w` is the
+//! thought, and the value at `w` is one CE64 word carrying
 //!
-//! A judgement outlives nothing it was made against. [`Judgements::read`]
-//! refuses one whose slot was freed and reused since (the generation moved,
-//! thought-git's `SlotPool` says `Stale`), and [`Judgements::record`]
-//! refuses one made against another W0. This is the rule ACT-R's
-//! `StaleCandidate` applies to a whole batch.
+//! - the W bits (53-58) of the thought it is about,
+//! - the NARS truth (frequency 24-31, confidence 32-39),
+//! - the epistemic state (59-63): topology, and the certification (61-63).
 //!
-//! A slot is not a thought's identity: a slot is reused once its thought is
-//! freed. [`ThoughtEventId`] is the durable identity the cold record keeps;
-//! slot and generation stay on the hot side.
+//! Presence is a mask over the register (`judged`), so an unjudged lane is
+//! absent, never a zero verdict. A set of thoughts is a selection over the
+//! register: a `u64` over W, read in place, never a list of tuples.
 //!
-//! H2 bridges judgements to ACT-R: [`candidates`] turns one evaluator's
-//! verdicts into ACT-R candidates evaluated at the cycle's W0, and
-//! [`propose`] arbitrates them at the current W0. A batch judged against
-//! another W0 is refused whole (ACT-R's `StaleCandidate`).
+//! **Certification replaces argmax.** Deciding is an epistemic transition:
+//! verification promotes the certification bits of the verdict it confirmed
+//! ([`Verdicts::certify`]). Selecting is an ABI filter, `(word & care) ==
+//! pattern`, over the register ([`Verdicts::filter`],
+//! [`Verdicts::certified`]): the certified thought is the one that passes,
+//! and two certified thoughts at one level are a contradiction, never a
+//! ranking. ACT-R arbitration remains only where nothing is certified yet, to
+//! order which hypothesis to verify next ([`Verdicts::select`]).
 //!
-//! H1 has one evaluator, [`nars_evidence`]: NARS truth from evidence counts,
+//! A verdict outlives nothing it was made against: [`Verdicts::read`] refuses
+//! a lane whose slot was freed or reused since (the generation moved), and
+//! [`Verdicts::record`] refuses a verdict made against another W0.
+//!
+//! The one evaluator is [`nars_evidence`]: NARS truth from evidence counts,
 //! `f = w⁺ / w`, `c = w / (w + 1)`, fused with `NarsTruth::revision`. The
-//! syllogism truth functions (deduction, induction, abduction) live in
-//! `lance-graph-planner`, which a git consumer cannot resolve yet (its `p64`
-//! path leaves the checkout); they arrive with that crate.
+//! register quantizes truth to the CE64 byte fields (1/255).
 
 use std::time::Instant;
 
-use lance_graph_act_r::{arbitrate, Candidate, Decision, Refusal as ActRefusal, Snapshot};
+use causal_edge::edge::CausalEdge64;
+use causal_edge::layout::{SPARE_MASK, SPARE_SHIFT};
+use lance_graph_act_r::{arbitrate, Decision, Lanes, Refusal as ActRefusal, Snapshot};
 use lance_graph_contract::alpha::AlphaAddr;
+use lance_graph_contract::epistemic_state5::{Certification3, Epi5Gen, EpistemicState5, Topology2};
 use lance_graph_contract::exploration::NarsTruth;
 use lance_graph_thought_git::slots::{Slot, SlotPool};
 use lance_graph_thought_git::spaces::ThoughtTables;
 
-/// The durable identity of a thought: the W0 version it was branched over
-/// and the caller's thought number. Unlike a [`Slot`], it survives the slot
-/// being freed and reused; the cold record keys a thought by it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ThoughtEventId {
-    pub w0_version: u64,
-    pub thought: u32,
-}
+/// W lanes: the 6-bit W coordinate.
+pub const LANES: usize = 64;
 
-impl ThoughtEventId {
-    /// The durable identity of the thought now in `slot`: its thought number
-    /// as the pool holds it, never the slot index.
-    ///
-    /// # Errors
-    /// [`JudgeRefusal::StaleThought`] when the slot no longer holds that thought.
-    pub fn of(pool: &SlotPool, slot: Slot, w0_version: u64) -> Result<Self, JudgeRefusal> {
-        let thought = pool
-            .thought(slot)
-            .map_err(|_| JudgeRefusal::StaleThought(slot))?;
-        Ok(Self {
-            w0_version,
-            thought,
-        })
-    }
-
-    /// The rollout id the cold record stores for this thought.
-    #[must_use]
-    pub fn rollout_id(&self) -> String {
-        format!("thought:{}:{}", self.w0_version, self.thought)
-    }
-}
-
-/// An evaluator's id. Ids are the caller's; the harness only compares them.
+/// An evaluator's id. Ids are the caller's; one register holds one
+/// evaluator's verdicts.
 pub type EvaluatorId = u32;
-
-/// What a judgement is about: one thought in one slot generation, branched
-/// over one W0 version, judged by one evaluator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct JudgementKey {
-    pub thought: Slot,
-    pub w0_version: u64,
-    pub evaluator: EvaluatorId,
-}
 
 /// Why an evaluator gave no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,9 +58,7 @@ pub enum Reason {
     NoEvidence,
 }
 
-/// An evaluator's answer. H1 carries the variants its one evaluator gives;
-/// the others in the harness plan (`Equivalent`, `Derives`, `Utility`,
-/// `Touches`) arrive with the evaluators that give them.
+/// An evaluator's answer for one thought.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Verdict {
     /// NARS truth: frequency and confidence.
@@ -99,105 +67,309 @@ pub enum Verdict {
     Refused(Reason),
 }
 
-/// One evaluator's verdict on one thought.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Judgement {
-    pub key: JudgementKey,
-    pub verdict: Verdict,
-    /// Wall time the evaluator took, for the per-thought budget.
-    pub cost_ns: u64,
-}
-
-/// Why a judgement was not recorded or not read.
+/// Why a verdict was not recorded, read or certified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JudgeRefusal {
-    /// The judgement was made against another W0 than this cycle's.
+    /// The verdict was made against another W0 than this register's.
     OtherW0 { judged: u64, current: u64 },
-    /// The slot was freed or reused since the judgement was made.
+    /// The slot was freed or reused since the verdict was made.
     StaleThought(Slot),
-    /// No judgement by this evaluator for this thought.
+    /// No verdict at this lane.
     Missing,
+    /// The lane holds a refusal, which has no truth to certify.
+    NothingToCertify,
+    /// The slot index is no W lane (0 is W0, never a thought).
+    NotALane(Slot),
 }
 
-/// The judgements of one exploration cycle, resident. Nothing here is
-/// persisted; the cold record does that.
+/// The epistemic code a fresh verdict is written with: certification `Open`,
+/// topology `Unknown`.
+fn open_code() -> u8 {
+    EpistemicState5::new(Epi5Gen::V1, Topology2::Unknown, Certification3::Open).raw()
+}
+
+/// One evaluator's verdicts over the W dimension of one W0: a register of
+/// CE64 words indexed by W, with a presence mask. Nothing here is persisted.
 #[derive(Debug, Clone)]
-pub struct Judgements {
+pub struct Verdicts {
     w0_version: u64,
-    entries: Vec<Judgement>,
+    evaluator: EvaluatorId,
+    /// The register: `edges[w]` is the verdict on the thought at W `w`.
+    edges: [CausalEdge64; LANES],
+    /// Presence: bit `w` set when lane `w` holds a verdict.
+    judged: u64,
+    /// Bit `w` set when lane `w`'s verdict is a refusal (`Unreadable`).
+    unreadable: u64,
+    /// Bit `w` set when lane `w`'s verdict is a refusal (`NoEvidence`).
+    no_evidence: u64,
+    /// The slot generation each lane's verdict was made under.
+    generation: [u32; LANES],
 }
 
-impl Judgements {
-    /// An empty cycle over the W0 at `w0_version`.
+impl Verdicts {
+    /// An empty register for `evaluator` over the W0 at `w0_version`.
     #[must_use]
-    pub fn over(w0_version: u64) -> Self {
+    pub fn over(w0_version: u64, evaluator: EvaluatorId) -> Self {
         Self {
             w0_version,
-            entries: Vec::new(),
+            evaluator,
+            edges: [CausalEdge64::ZERO; LANES],
+            judged: 0,
+            unreadable: 0,
+            no_evidence: 0,
+            generation: [0; LANES],
         }
     }
 
-    /// The W0 version this cycle judges against.
+    /// The W0 version this register judges against.
     #[must_use]
     pub fn w0_version(&self) -> u64 {
         self.w0_version
     }
 
-    /// Record a judgement. A later judgement by the same evaluator on the
-    /// same thought replaces the earlier one.
+    /// The evaluator whose verdicts these are.
+    #[must_use]
+    pub fn evaluator(&self) -> EvaluatorId {
+        self.evaluator
+    }
+
+    /// Presence over W: the lanes holding a verdict.
+    #[must_use]
+    pub fn judged(&self) -> u64 {
+        self.judged
+    }
+
+    /// The CE64 word at lane `w`, or `None` when the lane holds no verdict.
+    #[must_use]
+    pub fn word(&self, w: u8) -> Option<CausalEdge64> {
+        let w = usize::from(w);
+        (w < LANES && self.judged >> w & 1 == 1).then(|| self.edges[w])
+    }
+
+    fn lane(slot: Slot) -> Result<usize, JudgeRefusal> {
+        let w = usize::from(slot.index);
+        if w == 0 || w >= LANES {
+            return Err(JudgeRefusal::NotALane(slot));
+        }
+        Ok(w)
+    }
+
+    /// Record `verdict` on the thought in `slot`, made against `w0_version`.
+    /// A later verdict on the same lane replaces the earlier one and starts
+    /// it again at certification `Open`.
     ///
     /// # Errors
-    /// [`JudgeRefusal::OtherW0`] when it was made against another W0.
-    pub fn record(&mut self, j: Judgement) -> Result<(), JudgeRefusal> {
-        if j.key.w0_version != self.w0_version {
+    /// [`JudgeRefusal::OtherW0`] when it was made against another W0;
+    /// [`JudgeRefusal::NotALane`] for slot index 0 or past the last lane.
+    pub fn record(
+        &mut self,
+        slot: Slot,
+        w0_version: u64,
+        verdict: Verdict,
+    ) -> Result<(), JudgeRefusal> {
+        if w0_version != self.w0_version {
             return Err(JudgeRefusal::OtherW0 {
-                judged: j.key.w0_version,
+                judged: w0_version,
                 current: self.w0_version,
             });
         }
-        self.entries.retain(|e| e.key != j.key);
-        self.entries.push(j);
+        let w = Self::lane(slot)?;
+        let bit = 1u64 << w;
+        let mut e = CausalEdge64::ZERO
+            .with_w_slot(slot.index)
+            .with_epistemic_raw5(open_code());
+        self.unreadable &= !bit;
+        self.no_evidence &= !bit;
+        match verdict {
+            Verdict::Truth {
+                frequency,
+                confidence,
+            } => {
+                e.set_frequency(frequency);
+                e.set_confidence(confidence);
+            }
+            Verdict::Refused(Reason::Unreadable) => self.unreadable |= bit,
+            Verdict::Refused(Reason::NoEvidence) => self.no_evidence |= bit,
+        }
+        self.edges[w] = e;
+        self.judged |= bit;
+        self.generation[w] = slot.generation;
         Ok(())
     }
 
-    /// The verdict of `evaluator` on the thought in `slot`, if that thought
-    /// is still the one in the slot.
+    /// Check that `slot` is still the thought lane `w`'s verdict was made on.
+    fn fresh(&self, pool: &SlotPool, slot: Slot) -> Result<usize, JudgeRefusal> {
+        let w = Self::lane(slot)?;
+        pool.thought(slot)
+            .map_err(|_| JudgeRefusal::StaleThought(slot))?;
+        // A verdict made under an older generation of this lane belongs to a
+        // thought that is gone: the live thought has none yet.
+        if self.judged >> w & 1 == 0 || self.generation[w] != slot.generation {
+            return Err(JudgeRefusal::Missing);
+        }
+        Ok(w)
+    }
+
+    /// The verdict on the thought in `slot`, if that thought is still the one
+    /// in the slot.
     ///
     /// # Errors
     /// [`JudgeRefusal::StaleThought`] when `pool` no longer holds `slot`
-    /// under its generation; [`JudgeRefusal::Missing`] when no such
-    /// judgement was recorded.
-    pub fn read(
-        &self,
+    /// under its generation, or the verdict was made under another
+    /// generation; [`JudgeRefusal::Missing`] when the lane holds no verdict.
+    pub fn read(&self, pool: &SlotPool, slot: Slot) -> Result<Verdict, JudgeRefusal> {
+        let w = self.fresh(pool, slot)?;
+        let bit = 1u64 << w;
+        Ok(if self.unreadable & bit != 0 {
+            Verdict::Refused(Reason::Unreadable)
+        } else if self.no_evidence & bit != 0 {
+            Verdict::Refused(Reason::NoEvidence)
+        } else {
+            Verdict::Truth {
+                frequency: self.edges[w].frequency(),
+                confidence: self.edges[w].confidence(),
+            }
+        })
+    }
+
+    /// Promote the certification of the thought in `slot` to `to`: the
+    /// epistemic transition verification makes. Only the certification bits
+    /// (61-63) change; the truth and W bits stay.
+    ///
+    /// # Errors
+    /// As [`read`](Self::read), and [`JudgeRefusal::NothingToCertify`] for a
+    /// lane whose verdict is a refusal.
+    pub fn certify(
+        &mut self,
         pool: &SlotPool,
         slot: Slot,
-        evaluator: EvaluatorId,
-    ) -> Result<Verdict, JudgeRefusal> {
-        pool.thought(slot)
-            .map_err(|_| JudgeRefusal::StaleThought(slot))?;
-        let key = JudgementKey {
-            thought: slot,
-            w0_version: self.w0_version,
-            evaluator,
-        };
-        self.entries
-            .iter()
-            .find(|e| e.key == key)
-            .map(|e| e.verdict)
-            .ok_or(JudgeRefusal::Missing)
+        to: Certification3,
+    ) -> Result<(), JudgeRefusal> {
+        let w = self.fresh(pool, slot)?;
+        if (self.unreadable | self.no_evidence) >> w & 1 == 1 {
+            return Err(JudgeRefusal::NothingToCertify);
+        }
+        let e = self.edges[w].0;
+        self.edges[w] = CausalEdge64((e & !SPARE_MASK) | (u64::from(to.code()) << SPARE_SHIFT));
+        Ok(())
     }
 
-    /// The number of judgements recorded.
+    /// The ABI filter over the register: bit `w` set where lane `w` holds a
+    /// truth verdict and `(word & care) == pattern`. Read in place; nothing
+    /// is decoded or allocated.
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    pub fn filter(&self, pattern: u64, care: u64) -> u64 {
+        let mut out = 0u64;
+        let mut rest = self.judged & !(self.unreadable | self.no_evidence);
+        while rest != 0 {
+            let w = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            if self.edges[w].0 & care == pattern {
+                out |= 1 << w;
+            }
+        }
+        out
     }
 
-    /// True when nothing is recorded.
+    /// The thoughts certified at exactly `level`: one [`filter`](Self::filter)
+    /// on the certification bits.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn certified(&self, level: Certification3) -> u64 {
+        self.filter(u64::from(level.code()) << SPARE_SHIFT, SPARE_MASK)
     }
+
+    /// Decide at certification `level`, at the W0 that is current now.
+    ///
+    /// - One thought certified at `level`: that thought ([`Selection::Certified`]).
+    /// - Several: a contradiction, never a ranking ([`Selection::Contradiction`]).
+    /// - None: ACT-R orders the uncertified hypotheses, to say which to
+    ///   verify next ([`Selection::VerifyNext`]). A hypothesis is eligible
+    ///   when its expectation is above one half; its utility is the
+    ///   expectation and its activation the confidence.
+    ///
+    /// Every judged lane must still hold the thought its verdict was made on
+    /// (`pool` at the recorded generation); otherwise the whole register is
+    /// refused, as ACT-R refuses a stale batch.
+    ///
+    /// # Errors
+    /// [`SelectRefusal::Stale`] for the lowest lane whose thought is gone;
+    /// [`SelectRefusal::Arbitration`] when ACT-R refuses the uncertified
+    /// batch, including a register judged against another W0 than
+    /// `current_w0`.
+    pub fn select(
+        &self,
+        pool: &SlotPool,
+        level: Certification3,
+        current_w0: u64,
+    ) -> Result<Selection, SelectRefusal> {
+        let mut rest = self.judged;
+        while rest != 0 {
+            let w = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let slot = Slot {
+                index: w as u8,
+                generation: self.generation[w],
+            };
+            if pool.thought(slot).is_err() {
+                return Err(SelectRefusal::Stale(slot));
+            }
+        }
+        let certified = self.certified(level);
+        match certified.count_ones() {
+            1 => return Ok(Selection::Certified(certified.trailing_zeros() as u8)),
+            0 => {}
+            _ => return Ok(Selection::Contradiction(certified)),
+        }
+        let truths = self.judged & !(self.unreadable | self.no_evidence);
+        let mut utility = [0f32; LANES];
+        let mut activation = [0f32; LANES];
+        let mut eligible = 0u64;
+        let mut rest = truths;
+        while rest != 0 {
+            let w = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let e = self.edges[w];
+            let x = NarsTruth::new(e.frequency(), e.confidence()).expectation();
+            utility[w] = x;
+            activation[w] = e.confidence();
+            if x > 0.5 {
+                eligible |= 1 << w;
+            }
+        }
+        let decision = arbitrate(
+            snapshot(current_w0),
+            &Lanes {
+                present: self.judged,
+                eligible,
+                evaluated_at: snapshot(self.w0_version),
+                evaluated: self.judged,
+                utility: &utility,
+                activation: &activation,
+            },
+        )
+        .map_err(SelectRefusal::Arbitration)?;
+        Ok(Selection::VerifyNext(decision))
+    }
+}
+
+/// Why [`Verdicts::select`] decided nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SelectRefusal {
+    /// A judged lane's thought was freed or reused since its verdict.
+    Stale(Slot),
+    /// ACT-R refused the uncertified batch.
+    Arbitration(ActRefusal),
+}
+
+/// What [`Verdicts::select`] decided.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Selection {
+    /// Exactly one thought is certified at the level asked: its W lane.
+    Certified(u8),
+    /// More than one thought is certified at that level: their W lanes.
+    Contradiction(u64),
+    /// Nothing is certified; ACT-R names the hypothesis to verify next.
+    VerifyNext(Decision),
 }
 
 /// NARS truth from evidence counts: `w⁺` positive out of `w` counted,
@@ -212,25 +384,26 @@ pub fn truth_from_evidence(positive: u32, total: u32) -> Option<NarsTruth> {
     Some(NarsTruth::new(p / w, w / (w + 1.0)))
 }
 
-/// The H1 NARS evaluator. For each address in `addrs`, `evidence` reads the
-/// W0 row and the thought's row and answers `Some(true)` (supports),
+/// The NARS evaluator. For each address in `addrs`, `evidence` reads the W0
+/// row and the thought's row and answers `Some(true)` (supports),
 /// `Some(false)` (contradicts) or `None` (no evidence). The counts become a
-/// NARS truth; when `prior` is given it is fused in by revision.
+/// NARS truth; when `prior` is given it is fused in by revision. Returns the
+/// verdict and the evaluator's wall time in nanoseconds.
 ///
 /// The thought is read through `ThoughtTables::read`, the merge on read over
 /// the borrowed W0; nothing of it is kept.
 pub fn nars_evidence(
     tt: &ThoughtTables<'_>,
     base: impl Fn(AlphaAddr) -> Option<[u8; 512]>,
-    key: JudgementKey,
+    thought: Slot,
     addrs: &[AlphaAddr],
     prior: Option<NarsTruth>,
     evidence: impl Fn(&[u8; 512], &[u8; 512]) -> Option<bool>,
-) -> Judgement {
+) -> (Verdict, u64) {
     let started = Instant::now();
     let mut counts = Some((0u32, 0u32));
     for &addr in addrs {
-        let (Ok(row), Some(w0)) = (tt.read(key.thought, addr), base(addr)) else {
+        let (Ok(row), Some(w0)) = (tt.read(thought, addr), base(addr)) else {
             counts = None;
             break;
         };
@@ -252,15 +425,12 @@ pub fn nars_evidence(
             }
         },
     };
-    Judgement {
-        key,
-        verdict,
-        cost_ns: u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
-    }
+    let cost_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    (verdict, cost_ns)
 }
 
-/// The address ACT-R snapshots name: thought 0, the W0 every thought of the
-/// cycle is branched over.
+/// The address ACT-R snapshots name: W0, the base every thought of the cycle
+/// is branched over.
 pub const W0_ADDRESS: u128 = 0;
 
 /// The ACT-R snapshot of the W0 at `w0_version`.
@@ -270,78 +440,4 @@ pub fn snapshot(w0_version: u64) -> Snapshot {
         thought_address: W0_ADDRESS,
         witness_version: w0_version,
     }
-}
-
-/// Why no proposal came out of a cycle.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ProposeRefusal {
-    /// A judgement could not be read (stale thought, or missing).
-    Judge(JudgeRefusal),
-    /// ACT-R refused the batch (stale candidate, no eligible thought, bad score).
-    Arbitration(ActRefusal),
-}
-
-/// One ACT-R candidate per thought, from `evaluator`'s verdicts, evaluated at
-/// the cycle's W0. A thought is eligible when its verdict is a truth whose
-/// expectation is above one half; its utility is that expectation and its
-/// activation the confidence. The rule id is the thought number.
-///
-/// # Errors
-/// The first [`JudgeRefusal`] of a thought whose judgement cannot be read.
-pub fn candidates(
-    book: &Judgements,
-    pool: &SlotPool,
-    evaluator: EvaluatorId,
-    thoughts: &[(Slot, ThoughtEventId)],
-) -> Result<Vec<Candidate>, JudgeRefusal> {
-    let at = snapshot(book.w0_version());
-    thoughts
-        .iter()
-        .map(|&(slot, event)| {
-            let verdict = book.read(pool, slot, evaluator)?;
-            let (eligible, utility, activation) = match verdict {
-                Verdict::Truth {
-                    frequency,
-                    confidence,
-                } => {
-                    let e = NarsTruth::new(frequency, confidence).expectation();
-                    (e > 0.5, e, confidence)
-                }
-                Verdict::Refused(_) => (false, 0.0, 0.0),
-            };
-            Ok(Candidate {
-                rule_id: u64::from(event.thought),
-                eligible,
-                utility,
-                activation,
-                evaluated_at: at,
-            })
-        })
-        .collect()
-}
-
-/// Arbitrate the cycle's thoughts at the W0 that is current now. The
-/// decision is a proposal, never an admission: the gate decides.
-///
-/// # Errors
-/// [`ProposeRefusal::Judge`] for an unreadable judgement;
-/// [`ProposeRefusal::Arbitration`] when ACT-R refuses, including every
-/// candidate of a batch judged against another W0 than `current_w0`.
-pub fn propose(
-    book: &Judgements,
-    pool: &SlotPool,
-    evaluator: EvaluatorId,
-    thoughts: &[(Slot, ThoughtEventId)],
-    current_w0: u64,
-) -> Result<(Decision, ThoughtEventId), ProposeRefusal> {
-    let batch = candidates(book, pool, evaluator, thoughts).map_err(ProposeRefusal::Judge)?;
-    let decision = arbitrate(snapshot(current_w0), &batch).map_err(ProposeRefusal::Arbitration)?;
-    let event = thoughts
-        .iter()
-        .map(|&(_, e)| e)
-        .find(|e| u64::from(e.thought) == decision.rule_id)
-        .ok_or(ProposeRefusal::Arbitration(
-            ActRefusal::NoEligibleProduction,
-        ))?;
-    Ok((decision, event))
 }

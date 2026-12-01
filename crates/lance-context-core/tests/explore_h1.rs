@@ -1,11 +1,10 @@
 //! H1 of the exploration harness: branch thoughts, judge them with one
-//! evaluator (NARS truth from evidence), and refuse a judgement whose thought
-//! is gone or whose W0 is not this cycle's.
+//! evaluator (NARS truth from evidence) into a register of CE64 words over W,
+//! and refuse a verdict whose thought is gone or whose W0 is not this cycle's.
 #![cfg(feature = "explore")]
 
 use lance_context_core::exploration::{
-    nars_evidence, truth_from_evidence, JudgeRefusal, Judgement, JudgementKey, Judgements, Reason,
-    Verdict,
+    nars_evidence, truth_from_evidence, JudgeRefusal, Reason, Verdict, Verdicts,
 };
 use lance_graph_contract::alpha::{AlphaAddr, AlphaAllocation};
 use lance_graph_contract::canonical_node::{EdgeBlock, NodeGuid, NodeRow, TailVariant};
@@ -51,14 +50,6 @@ fn lookup(w0: &[NodeRow]) -> impl Fn(AlphaAddr) -> Option<[u8; 512]> + '_ {
     move |addr| w0.iter().find(|r| r.key == addr).map(row_bytes)
 }
 
-fn key(thought: Slot) -> JudgementKey {
-    JudgementKey {
-        thought,
-        w0_version: W0_VERSION,
-        evaluator: NARS,
-    }
-}
-
 fn addrs(w0: &[NodeRow]) -> Vec<AlphaAddr> {
     w0.iter().map(|r| r.key).collect()
 }
@@ -82,26 +73,26 @@ fn a_thought_is_judged_by_its_evidence() {
     tt.write(t, w0[1].key, 1, &with(&w0[1], 0x42)).unwrap();
     tt.write(t, w0[2].key, 1, &with(&w0[2], 0x41)).unwrap();
 
-    let j = nars_evidence(&tt, lookup(&w0), key(t), &addrs(&w0), None, evidence);
+    let (verdict, _) = nars_evidence(&tt, lookup(&w0), t, &addrs(&w0), None, evidence);
     let Verdict::Truth {
         frequency,
         confidence,
-    } = j.verdict
+    } = verdict
     else {
-        panic!("{j:?}");
+        panic!("{verdict:?}");
     };
     assert!((frequency - 2.0 / 3.0).abs() < 1e-6, "{frequency}");
     assert!((confidence - 0.75).abs() < 1e-6, "{confidence}");
 
-    let silent = nars_evidence(&tt, lookup(&w0), key(quiet), &addrs(&w0), None, evidence);
-    assert_eq!(silent.verdict, Verdict::Refused(Reason::NoEvidence));
+    let (silent, _) = nars_evidence(&tt, lookup(&w0), quiet, &addrs(&w0), None, evidence);
+    assert_eq!(silent, Verdict::Refused(Reason::NoEvidence));
 
     let unplaced = Slot {
         index: 9,
         generation: 0,
     };
-    let refused = nars_evidence(&tt, lookup(&w0), key(unplaced), &addrs(&w0), None, evidence);
-    assert_eq!(refused.verdict, Verdict::Refused(Reason::Unreadable));
+    let (refused, _) = nars_evidence(&tt, lookup(&w0), unplaced, &addrs(&w0), None, evidence);
+    assert_eq!(refused, Verdict::Refused(Reason::Unreadable));
 }
 
 /// FAILS IF: a prior is ignored, or revision moves frequency the wrong way.
@@ -129,21 +120,11 @@ fn a_judgement_dies_with_its_thought() {
     tt.place(old, Placement::Table(table)).unwrap();
     tt.write(old, w0[0].key, 1, &with(&w0[0], 0x40)).unwrap();
 
-    let mut book = Judgements::over(W0_VERSION);
-    book.record(nars_evidence(
-        &tt,
-        lookup(&w0),
-        key(old),
-        &addrs(&w0),
-        None,
-        evidence,
-    ))
-    .unwrap();
-    // Live: the judgement reads back.
-    assert!(matches!(
-        book.read(&pool, old, NARS),
-        Ok(Verdict::Truth { .. })
-    ));
+    let mut book = Verdicts::over(W0_VERSION, NARS);
+    let (verdict, _) = nars_evidence(&tt, lookup(&w0), old, &addrs(&w0), None, evidence);
+    book.record(old, W0_VERSION, verdict).unwrap();
+    // Live: the verdict reads back.
+    assert!(matches!(book.read(&pool, old), Ok(Verdict::Truth { .. })));
 
     // The thought is discarded and its slot reused by a new thought.
     tt.discard(old).unwrap();
@@ -152,37 +133,26 @@ fn a_judgement_dies_with_its_thought() {
     assert_eq!(new.index, old.index, "the slot is reused");
     assert_ne!(new.generation, old.generation);
 
-    assert_eq!(
-        book.read(&pool, old, NARS),
-        Err(JudgeRefusal::StaleThought(old))
-    );
-    // The new thought in the same slot has no judgement yet.
-    assert_eq!(book.read(&pool, new, NARS), Err(JudgeRefusal::Missing));
+    assert_eq!(book.read(&pool, old), Err(JudgeRefusal::StaleThought(old)));
+    // The new thought at the same W has no verdict yet: the old generation's
+    // word is not its verdict.
+    assert_eq!(book.read(&pool, new), Err(JudgeRefusal::Missing));
 }
 
-/// FAILS IF: a judgement made against another W0 enters this cycle.
+/// FAILS IF: a verdict made against another W0 enters this cycle.
 #[test]
-fn a_judgement_against_another_w0_is_refused() {
-    let mut book = Judgements::over(W0_VERSION);
+fn a_verdict_against_another_w0_is_refused() {
+    let mut book = Verdicts::over(W0_VERSION, NARS);
     let slot = Slot {
         index: 1,
         generation: 0,
     };
-    let j = Judgement {
-        key: JudgementKey {
-            thought: slot,
-            w0_version: W0_VERSION + 1,
-            evaluator: NARS,
-        },
-        verdict: Verdict::Refused(Reason::NoEvidence),
-        cost_ns: 0,
-    };
     assert_eq!(
-        book.record(j),
+        book.record(slot, W0_VERSION + 1, Verdict::Refused(Reason::NoEvidence)),
         Err(JudgeRefusal::OtherW0 {
             judged: W0_VERSION + 1,
             current: W0_VERSION
         })
     );
-    assert!(book.is_empty());
+    assert_eq!(book.judged(), 0);
 }

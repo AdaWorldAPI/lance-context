@@ -34,9 +34,10 @@ lanes = [
     "dep:lance-graph-vrl",
     "dep:lance-graph-xlog",
 ]
-# The exploration harness (H1): judgements keyed to (thought, generation, W0
-# version), stale-refused, with a NARS truth evaluator.
-explore = ["lanes", "dep:lance-graph-thought-git", "dep:lance-graph-act-r"]
+# The exploration harness: one evaluator's verdicts as a register of CE64
+# words over the W dimension (the thought is its W coordinate, never a
+# spelled id), certification as the decision, ACT-R only before it.
+explore = ["lanes", "dep:lance-graph-thought-git", "dep:lance-graph-act-r", "dep:causal-edge"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -92,6 +93,8 @@ lance-graph-xlog = { git = "https://github.com/AdaWorldAPI/lance-graph", branch 
 lance-graph-thought-git = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
 # Feature `explore`, H2: ACT-R arbitration over judged thoughts.
 lance-graph-act-r = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+# Feature `explore`: the CE64 word each verdict is (W, truth, certification).
+causal-edge = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
 
 [dev-dependencies]
 # Snapshotting recorder so tests can assert which metric series an operation
