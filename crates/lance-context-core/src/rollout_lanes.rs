@@ -1,8 +1,12 @@
 //! Rollout reads in lance-graph's `identity[index]` shape (feature `lanes`).
 //!
 //! A rollout row is a position in an intake table, not an owned record: the
-//! lanes are landed once, and a read resolves positions and reads the lanes it
-//! needs in place (lance-graph #2160). A GRPO group is one VRL recipe over the
+//! lanes are landed once, typed, and a read resolves positions and reads the
+//! lanes it needs in place (lance-graph #2160). Every column is declared
+//! before anything is landed, so nothing is detected from text: the key,
+//! the sequence order and the reward land as signed 32-bit lanes from their
+//! values (`Datum::Int`, never rendered to text), and the problem, rollout
+//! and grader land as text-code lanes. A GRPO group is one VRL recipe over the
 //! table: drop every row whose `problem` is not the group's, project the
 //! lanes, and let mask-risc fold the drop as one mask (#2177, #2178). Text
 //! cells come back as codes and are decoded only when a caller asks for a
@@ -16,8 +20,11 @@
 //! No DataFusion scanner and no JSON are on this path. The test
 //! `the_lanes_path_names_no_scanner_or_json` checks this module's own source.
 
+use lance_graph_contract::pg_row::{AbsentAs, LaneEncoding, PgType};
 use lance_graph_dt64::dr::{LocalMap, MapTable, Width};
-use lance_graph_intake::{IntakeRefusal, IntakeView, Owner, ShapeConfig, Table};
+use lance_graph_intake::{
+    ColumnConfig, Datum, IntakeRefusal, IntakeView, Owner, ShapeConfig, Table,
+};
 use lance_graph_vrl::{Recipe, Refusal as RecipeRefusal, Rows, Witness};
 use lance_graph_xlog::cube::{Cube, CubeRefusal};
 
@@ -96,31 +103,63 @@ fn milli(reward: f32) -> Result<i32, LanesRefusal> {
     Ok(scaled as i32)
 }
 
+/// The declared shape of every column: nothing is detected from text.
+fn declared() -> ShapeConfig {
+    let col = |ty, encoding| ColumnConfig {
+        ty: Some(ty),
+        encoding: Some(encoding),
+        absent: Some(AbsentAs::Null),
+    };
+    let int = || col(PgType::Int4, LaneEncoding::Signed);
+    let text = || col(PgType::Text, LaneEncoding::TextCode);
+    let columns = [
+        ("key", int()),
+        ("problem", text()),
+        ("rollout", text()),
+        ("seq", int()),
+        ("grader", text()),
+        ("reward", int()),
+    ]
+    .into_iter()
+    .map(|(name, c)| (name.to_owned(), c))
+    .collect();
+    ShapeConfig {
+        columns,
+        key: Some("key".to_owned()),
+    }
+}
+
 impl RolloutLanes {
-    /// Land `records` as lanes. Row `i` gets key `i + 1`. The landing is the
-    /// one step that reads the records; reads never decode them back.
+    /// Land `records` as typed lanes. Row `i` gets key `i + 1`. The landing
+    /// is the one step that reads the records; numbers are placed from their
+    /// values and text is borrowed from the records, so nothing is rendered
+    /// to text and parsed back. Reads never decode the records back.
     pub fn land(name: &str, records: &[RolloutRecord]) -> Result<Self, LanesRefusal> {
-        let mut owned: Vec<[Option<String>; 6]> = Vec::with_capacity(records.len());
+        let mut rows: Vec<Vec<Option<Datum<'_>>>> = Vec::with_capacity(records.len());
         for (i, r) in records.iter().enumerate() {
-            owned.push([
-                Some((i + 1).to_string()),
-                Some(r.problem_id.clone()),
-                Some(r.rollout_id.clone()),
-                Some(r.sequence_order.to_string()),
-                r.grader_id.clone(),
-                r.reward.map(milli).transpose()?.map(|m| m.to_string()),
+            rows.push(vec![
+                Some(Datum::Int(i as i64 + 1)),
+                Some(Datum::Text(&r.problem_id)),
+                Some(Datum::Text(&r.rollout_id)),
+                Some(Datum::Int(i64::from(r.sequence_order))),
+                r.grader_id.as_deref().map(Datum::Text),
+                r.reward
+                    .map(milli)
+                    .transpose()?
+                    .map(|m| Datum::Int(i64::from(m))),
             ]);
         }
-        let rows: Vec<Vec<Option<&str>>> = owned
-            .iter()
-            .map(|r| r.iter().map(Option::as_deref).collect())
-            .collect();
-        let config = ShapeConfig {
-            key: Some("key".to_owned()),
-            ..ShapeConfig::default()
-        };
-        let table = Table::from_rows(name, ROLLOUT_LANES_CLASS, &COLUMNS, &rows, &config)?;
+        let mut table = Table::from_rows(name, ROLLOUT_LANES_CLASS, &COLUMNS, &[], &declared())?;
+        table.append_values(&rows)?;
         Ok(Self { table })
+    }
+
+    /// Whether every column was declared, so none was detected from text.
+    pub fn is_declared(&self) -> bool {
+        self.table
+            .shape()
+            .iter()
+            .all(|c| c.verdict == lance_graph_intake::Verdict::Declared)
     }
 
     /// The number of live rows.
