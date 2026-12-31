@@ -1090,6 +1090,7 @@ impl ContextStore {
                     ListSource::All,
                     snapshots,
                 )
+                .await?
                 .filter(&filter)?;
                 let mut stream = scanner.try_into_stream().await?;
                 let mut rows: Vec<ContextRecord> = Vec::new();
@@ -1399,6 +1400,7 @@ impl ContextStore {
                         crate::ListSource::All,
                         snapshots.clone(),
                     )
+                    .await?
                     .project(&["id", "content_type"])?
                     .filter(&filter)?;
                     let mut stream = scanner.try_into_stream().await?;
@@ -1425,6 +1427,7 @@ impl ContextStore {
                         crate::ListSource::All,
                         snapshots,
                     )
+                    .await?
                     .project(&["external_id", "content_type"])?
                     .filter(&filter)?;
                     let mut stream = scanner.try_into_stream().await?;
@@ -1526,6 +1529,7 @@ impl ContextStore {
                     ListSource::All,
                     snapshots,
                 )
+                .await?
                 .filter(filter)?
                 .limit(Some(1), None)?;
                 let mut stream = scanner.try_into_stream().await?;
@@ -1610,7 +1614,8 @@ impl ContextStore {
                     "id",
                     ListSource::All,
                     snapshots,
-                );
+                )
+                .await?;
                 let scanner = if projection.loads_all() {
                     scanner
                 } else {
@@ -1718,6 +1723,7 @@ impl ContextStore {
                     ListSource::All,
                     snapshots.clone(),
                 )
+                .await?
                 .project(&columns)?
                 .filter(&filter)?;
                 let mut stream = scanner.try_into_stream().await?;
@@ -1747,6 +1753,7 @@ impl ContextStore {
                                 ListSource::All,
                                 snapshots.clone(),
                             )
+                            .await?
                             .project(&["id", "supersedes_id"])?
                             .filter(&filter)?;
                             let mut stream = scanner.try_into_stream().await?;
@@ -1792,6 +1799,7 @@ impl ContextStore {
                     ListSource::All,
                     snapshots,
                 )
+                .await?
                 .project(&self.projected_columns(projection))?
                 .filter(&format!("id IN ({})", sql_quoted_list(&[&id])))?;
                 let mut stream = scanner.try_into_stream().await?;
@@ -2076,6 +2084,7 @@ impl ContextStore {
                     ListSource::All,
                     snapshots,
                 )
+                .await?
                 .project(&["id", "binary_payload"])?
                 .filter(&filter)?;
                 let mut stream = scanner.try_into_stream().await?;

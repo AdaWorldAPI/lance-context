@@ -61,7 +61,8 @@ async fn read_batches(
                 store.key_column(),
                 ListSource::All,
                 snapshots,
-            );
+            )
+            .await?;
             if let Some(columns) = columns {
                 scanner = scanner.project(columns)?;
             }

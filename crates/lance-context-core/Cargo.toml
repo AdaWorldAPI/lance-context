@@ -11,7 +11,9 @@ keywords = ["context", "multimodal", "lance", "agents", "storage"]
 categories = ["database", "data-structures", "science"]
 
 [features]
-default = ["metrics"]
+# Not ported to Lance 15: these metrics read hooks that only the modified
+# Lance 14 in vendor/ has.
+default = []
 # Emit Prometheus metrics for store operations (add/flush/WAL merge latency).
 # Optional so downstream consumers embedding this library are not forced to take
 # the `metrics` dependency; call sites compile to nothing when disabled.

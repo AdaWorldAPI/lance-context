@@ -2032,9 +2032,14 @@ mod tests {
         let current = store.refresh_latest().await.unwrap().unwrap();
         // Remove only old metadata, retaining the exact latest version so that
         // normal WAL discovery and publication are still possible.
+        let log = lance::dataset::mem_wal::util::mem_wal_dir_name(
+            &crate::store_base::mem_wal_dir_id(&coordinator.dataset)
+                .await
+                .unwrap(),
+        );
         let manifest_dir = dir
             .path()
-            .join("_mem_wal")
+            .join(log)
             .join(shard.to_string())
             .join("manifest");
         let latest = format!("{:064b}.binpb", current.version.reverse_bits());
@@ -2270,9 +2275,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let generation = Dataset::open(&format!(
-            "{uri}/_mem_wal/{shard}/{}",
-            manifest.sstables[0].path
+        let generation = Dataset::open(&lance::dataset::mem_wal::util::sstable_uri(
+            uri,
+            &crate::store_base::mem_wal_dir_id(&base).await.unwrap(),
+            &shard,
+            &manifest.sstables[0].path,
         ))
         .await
         .unwrap();

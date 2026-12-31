@@ -503,7 +503,8 @@ impl DatagenStore {
                     "event_id",
                     crate::ListSource::All,
                     snapshots,
-                );
+                )
+                .await?;
                 let scanner = match columns {
                     Some(columns) => {
                         let refs: Vec<&str> = columns.iter().map(String::as_str).collect();

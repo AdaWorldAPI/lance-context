@@ -100,7 +100,7 @@ impl object_store::ObjectStore for FaultStore {
             }
         }
         if self.mode.load(Ordering::SeqCst) == 3
-            && path.as_ref().contains("/_mem_wal/")
+            && path.as_ref().contains("_mem_wal/")
             && path.as_ref().contains("/_versions/")
         {
             return Err(fault());
@@ -121,7 +121,7 @@ impl object_store::ObjectStore for FaultStore {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         if self.mode.load(Ordering::SeqCst) == 6
-            && path.as_ref().contains("/_mem_wal/")
+            && path.as_ref().contains("_mem_wal/")
             && path.as_ref().contains("/manifest/")
         {
             return Err(fault());
@@ -418,12 +418,8 @@ fn failed_flush_recovers_without_new_rows_and_reports_retry_metrics() {
                 } else {
                     assert_eq!(manifest.sstables.len(), 1);
                     assert_eq!(manifest.sstables[0].physical_rows, Some(1));
-                    let generation_uri = format!(
-                        "{}/_mem_wal/{}/{}",
-                        base.uri(),
-                        base.write_shard,
-                        manifest.sstables[0].path
-                    );
+                    let generation_uri =
+                        base.generation_on_disk(base.write_shard, &manifest.sstables[0].path);
                     DatasetBuilder::from_uri(generation_uri)
                         .load()
                         .await
@@ -688,10 +684,9 @@ async fn fenced_writer_reopen_replays_wal_and_releases_old_tasks() {
             // Validate actual committed content before asserting task release.
             let mut rows = std::collections::BTreeSet::new();
             for generation in &manifest.sstables {
-                let ds = DatasetBuilder::from_uri(format!(
-                    "{}/_mem_wal/{}/{}",
-                    uri, base.write_shard, generation.path
-                ))
+                let ds = DatasetBuilder::from_uri(
+                    &base.generation_on_disk(base.write_shard, &generation.path),
+                )
                 .load()
                 .await
                 .unwrap();

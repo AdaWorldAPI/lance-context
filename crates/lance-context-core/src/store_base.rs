@@ -1882,6 +1882,7 @@ impl StorageBase {
         } else {
             (deleting.await?, stage.await?)
         };
+        let dir_id = mem_wal_dir_id(&self.dataset).await?;
         // A definitive conflict means no publication took place. Recompute
         // deletion masks on the newer base while reusing the immutable encoded
         // files. Never replay an unknown result or an ownership/fencing error.
@@ -1889,6 +1890,7 @@ impl StorageBase {
             let Operation::Update {
                 new_fragments,
                 compacted_sstables,
+                mem_wal_dir_id: log,
                 ..
             } = &mut deleted.transaction.operation
             else {
@@ -1902,6 +1904,8 @@ impl StorageBase {
                 ));
             }
             *new_fragments = fragments.clone();
+            // Lance refuses the commit if the table has another log by now.
+            *log = Some(dir_id.clone());
             compacted_sstables.extend(
                 watermarks.iter().map(|(shard, high)| {
                     lance_index::mem_wal::CompactedSsTable::new(*shard, *high)
@@ -2590,6 +2594,21 @@ impl StorageBase {
         ))
     }
 
+    /// Where a generation lies on a local disk, found by looking there and not by
+    /// asking for the log's id.
+    #[cfg(test)]
+    pub(crate) fn generation_on_disk(&self, shard_id: Uuid, path: &str) -> String {
+        let root = self.dataset.uri().trim_start_matches("file://").to_owned();
+        let logs: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|entry| entry.to_str().unwrap().ends_with("_mem_wal"))
+            .collect();
+        assert_eq!(logs.len(), 1, "one log in {root}: {logs:?}");
+        let found = logs[0].join(shard_id.to_string()).join(path);
+        found.to_str().unwrap().to_owned()
+    }
+
     /// Open a flushed generation dataset, inheriting the base dataset's session
     /// and this store's storage options.
     pub async fn open_flushed_dataset(&self, uri: &str) -> LanceResult<Dataset> {
@@ -3067,7 +3086,8 @@ impl StorageBase {
     #[cfg(test)]
     pub async fn lsm_scanner(&self) -> LanceResult<LsmScanner> {
         let shard_snapshots = self.wal_shard_snapshots().await?;
-        Ok(self.lsm_scanner_for_source(ListSource::All, shard_snapshots))
+        self.lsm_scanner_for_source(ListSource::All, shard_snapshots)
+            .await
     }
 
     /// Build a paginating scanner for the requested [`ListSource`],
@@ -3077,22 +3097,23 @@ impl StorageBase {
     /// - `All`: base table ∪ the flushed generations in `shard_snapshots`;
     /// - `Wal`: only the flushed generations, resolving relative generation
     ///   paths against the dataset root.
-    pub fn lsm_scanner_for_source(
+    pub async fn lsm_scanner_for_source(
         &self,
         source: ListSource,
         shard_snapshots: Vec<ShardSnapshot>,
-    ) -> LsmScanner {
+    ) -> LanceResult<LsmScanner> {
         Self::lsm_scanner_for_dataset(&self.dataset, &self.key_column, source, shard_snapshots)
+            .await
     }
 
-    pub fn lsm_scanner_for_dataset(
+    pub async fn lsm_scanner_for_dataset(
         dataset: &Dataset,
         key_column: &str,
         source: ListSource,
         shard_snapshots: Vec<ShardSnapshot>,
-    ) -> LsmScanner {
+    ) -> LanceResult<LsmScanner> {
         let merge_key = vec![key_column.to_string()];
-        match source {
+        let scanner = match source {
             ListSource::Fragments => {
                 LsmScanner::new(Arc::new(dataset.clone()), Vec::new(), merge_key)
             }
@@ -3109,7 +3130,8 @@ impl StorageBase {
                 )
                 .with_session(dataset.session())
             }
-        }
+        };
+        Ok(scanner.with_mem_wal_dir_id(mem_wal_dir_id(dataset).await?))
     }
 
     // ----------------------------------------------------------- open/create

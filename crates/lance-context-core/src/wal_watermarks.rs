@@ -120,6 +120,7 @@ mod tests {
                 .map(|g| SsTable::unmeasured(*g, format!("gen-{g}")))
                 .collect(),
             status: ShardStatus::Active,
+            sealed_by: None,
         }
     }
 

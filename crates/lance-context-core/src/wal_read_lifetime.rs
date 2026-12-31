@@ -58,9 +58,10 @@ pub(crate) async fn assert_read_survives_merge<T: std::fmt::Debug>(
     let paths: Vec<_> = snapshots
         .iter()
         .flat_map(|snapshot| {
-            snapshot.sstables.iter().map(|generation| {
-                writer.flushed_generation_uri(snapshot.shard_id, &generation.path)
-            })
+            snapshot
+                .sstables
+                .iter()
+                .map(|generation| writer.generation_on_disk(snapshot.shard_id, &generation.path))
         })
         .collect();
     assert!(!paths.is_empty());
@@ -116,9 +117,10 @@ pub(crate) async fn assert_read_after_merge<T: std::fmt::Debug>(
     let paths: Vec<_> = snapshots
         .iter()
         .flat_map(|snapshot| {
-            snapshot.sstables.iter().map(|generation| {
-                writer.flushed_generation_uri(snapshot.shard_id, &generation.path)
-            })
+            snapshot
+                .sstables
+                .iter()
+                .map(|generation| writer.generation_on_disk(snapshot.shard_id, &generation.path))
         })
         .collect();
     assert!(!paths.is_empty());

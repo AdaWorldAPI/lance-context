@@ -257,7 +257,7 @@ mod tests {
             number: 1,
             path: "abcdef12_gen_1".into(),
         };
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         manifests
             .initialize_shard(0, Default::default())
             .await
@@ -305,6 +305,7 @@ mod tests {
         let tickets = record(
             delayed(&store, 6, 0),
             &root,
+            "",
             shard,
             vec![generation.clone()],
         )
@@ -344,12 +345,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn publication_deadline_preserves_manifest_and_allows_later_retry() {
         let (store, root, shard, generation) = publication_fixture().await;
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         let before = manifests.refresh_latest().await.unwrap().unwrap();
         let started = tokio::time::Instant::now();
         let error = record(
             delayed(&store, 31, 0),
             &root,
+            "",
             shard,
             vec![generation.clone()],
         )
@@ -373,7 +375,7 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        let tickets = record(store.clone(), &root, shard, vec![generation])
+        let tickets = record(store.clone(), &root, "", shard, vec![generation])
             .await
             .unwrap();
         assert!(!recover_one(store.clone(), &root, &tickets[0])
@@ -396,7 +398,7 @@ mod tests {
             number: 1,
             path: "abcdef12_gen_1".into(),
         };
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         manifests
             .initialize_shard(0, Default::default())
             .await
@@ -433,7 +435,7 @@ mod tests {
     }
 
     async fn drain(store: Arc<ObjectStore>, root: &Path, shard: Uuid) {
-        let manifests = ShardManifestStore::new(store, root, shard, 16);
+        let manifests = ShardManifestStore::new(store, root, "", shard, 16);
         manifests
             .commit_update(0, |current| {
                 let mut next = current.clone();
@@ -448,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn restart_discovers_intent_and_preserves_a_new_live_generation() {
         let (dir, store, root, shard, generation) = fixture().await;
-        let tickets = record(store.clone(), &root, shard, vec![generation.clone()])
+        let tickets = record(store.clone(), &root, "", shard, vec![generation.clone()])
             .await
             .unwrap();
         assert!(!recover_one(store.clone(), &root, &tickets[0])
@@ -461,7 +463,7 @@ mod tests {
             .is_ok());
         drain(store.clone(), &root, shard).await;
         let new_path = "fedcba98_gen_2";
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         manifests
             .commit_update(0, |current| {
                 let mut next = current.clone();
@@ -514,6 +516,7 @@ mod tests {
             assert!(record(
                 store.clone(),
                 &root,
+                "",
                 shard,
                 vec![Generation {
                     number: 1,
@@ -524,7 +527,7 @@ mod tests {
             .is_err());
         }
         let unknown = Uuid::new_v4();
-        let tickets = record(store.clone(), &root, unknown, vec![generation.clone()])
+        let tickets = record(store.clone(), &root, "", unknown, vec![generation.clone()])
             .await
             .unwrap();
         let data = data_path(&root, unknown, &generation.path);
@@ -539,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn interrupted_deletion_is_idempotent_and_bad_intent_does_not_block_good_one() {
         let (_dir, store, root, shard, generation) = fixture().await;
-        let tickets = record(store.clone(), &root, shard, vec![generation.clone()])
+        let tickets = record(store.clone(), &root, "", shard, vec![generation.clone()])
             .await
             .unwrap();
         drain(store.clone(), &root, shard).await;

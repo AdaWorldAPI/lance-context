@@ -171,6 +171,7 @@ mod tests {
         let manifests = ShardManifestStore::new(
             object_store.clone(),
             &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await.unwrap(),
             shard,
             16,
         );
@@ -197,6 +198,7 @@ mod tests {
         // regardless of its serialized bytes, must collide with version 1.
         let initial = lance::dataset::mem_wal::util::shard_manifest_path(
             &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await.unwrap(),
             &shard,
         )
         .join(lance::dataset::mem_wal::util::manifest_filename(1));
@@ -245,6 +247,7 @@ mod tests {
         let manifests = ShardManifestStore::new(
             dataset.object_store(None).await.unwrap(),
             &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await.unwrap(),
             shard,
             16,
         );
@@ -308,8 +311,11 @@ mod tests {
         let plan = snapshot_retired_writer(uri, None, writer).await.unwrap();
         let dataset = DatasetBuilder::from_uri(uri).load().await.unwrap();
         let shard = crate::store_base::derive_shard_id(Some(writer));
-        let prefix =
-            lance::dataset::mem_wal::util::shard_base_path(&dataset.branch_location().path, &shard);
+        let prefix = lance::dataset::mem_wal::util::shard_base_path(
+            &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await.unwrap(),
+            &shard,
+        );
         let store = dataset.object_store(None).await.unwrap();
         store
             .put_if_absent(
@@ -328,7 +334,13 @@ mod tests {
         ] {
             assert!(error.to_string().contains("stored objects"), "{error}");
         }
-        let manifests = ShardManifestStore::new(store, &dataset.branch_location().path, shard, 16);
+        let manifests = ShardManifestStore::new(
+            store,
+            &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await.unwrap(),
+            shard,
+            16,
+        );
         assert!(manifests.refresh_latest().await.unwrap().is_none());
     }
 
@@ -356,6 +368,7 @@ mod tests {
         let manifests = ShardManifestStore::new(
             dataset.object_store(None).await.unwrap(),
             &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await.unwrap(),
             shard,
             16,
         );
