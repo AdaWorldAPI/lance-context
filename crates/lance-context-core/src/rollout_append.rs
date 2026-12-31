@@ -366,6 +366,7 @@ async fn shard_store(dataset: &Dataset, shard: Uuid) -> Result<ShardManifestStor
     Ok(ShardManifestStore::new(
         dataset.object_store(None).await?,
         &dataset.branch_location().path,
+        &crate::store_base::mem_wal_dir_id(dataset).await?,
         shard,
         16,
     ))
@@ -404,8 +405,10 @@ pub(crate) async fn reconcile_shard(
             .collect();
         let object_store = dataset.object_store(None).await?;
         let branch = dataset.branch_location().path.clone();
+        let dir_id = crate::store_base::mem_wal_dir_id(dataset).await?;
         let retirements =
-            crate::wal_retirement::record(object_store.clone(), &branch, shard, retiring).await?;
+            crate::wal_retirement::record(object_store.clone(), &branch, &dir_id, shard, retiring)
+                .await?;
         let phase = crate::merge_write_scope::work_stage("wal_drain");
         crate::merge_write_scope::drain_generations(store, manifest.writer_epoch, generations)
             .await?;
@@ -434,6 +437,7 @@ pub async fn has_sealed_wal(
 pub struct SealedWalProbe {
     store: Arc<lance_io::object_store::ObjectStore>,
     root: object_store::path::Path,
+    dir_id: String,
 }
 
 impl SealedWalProbe {
@@ -442,6 +446,7 @@ impl SealedWalProbe {
         Ok(Self {
             store: dataset.object_store(None).await?,
             root: dataset.branch_location().path.clone(),
+            dir_id: crate::store_base::mem_wal_dir_id(&dataset).await?,
         })
     }
 
@@ -449,6 +454,7 @@ impl SealedWalProbe {
         Ok(ShardManifestStore::new(
             self.store.clone(),
             &self.root,
+            &self.dir_id,
             derive_shard_id(Some(shard)),
             16,
         )
@@ -819,6 +825,7 @@ pub(crate) async fn commit_files(
         update_mode: None,
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
+        mem_wal_dir_id: Some(crate::store_base::mem_wal_dir_id(dataset).await?),
     };
     // Even zero-retry Lance transactions can rebase before their first write.
     let version = dataset.version().version;
@@ -863,6 +870,7 @@ pub async fn stage_with_options(
     .checkout_version(plan.base_version)
     .await?;
     options.validate(&dataset)?;
+    let dir_id = crate::store_base::mem_wal_dir_id(&dataset).await?;
     let dataset_uri = dataset.uri().to_owned();
     let schema = options.schema.clone();
     let check_base_on_recovery = options.replay_policy == ReplayPolicy::CheckBaseOnRecovery;
@@ -885,12 +893,8 @@ pub async fn stage_with_options(
     let mut completed = 0;
     'generations: for generation in &plan.generations {
         let _phase = crate::merge_write_scope::work_stage("wal_read");
-        let path = format!(
-            "{}/_mem_wal/{}/{}",
-            uri.trim_end_matches('/'),
-            plan.shard,
-            generation.path
-        );
+        let path =
+            lance::dataset::mem_wal::util::sstable_uri(uri, &dir_id, &plan.shard, &generation.path);
         let source = StorageBase::load_with_options(
             &path,
             options.storage_options.clone(),

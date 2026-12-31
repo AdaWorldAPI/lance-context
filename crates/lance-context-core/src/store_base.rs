@@ -45,6 +45,7 @@ use chrono::{DateTime, Utc};
 use datafusion::common::ScalarValue;
 use futures::{stream, StreamExt, TryStreamExt};
 use lance::dataset::index::DatasetIndexRemapperOptions;
+use lance::dataset::mem_wal::util::sstable_uri;
 use lance::dataset::mem_wal::{
     DatasetMemWalExt, LsmScanner, ShardManifestStore, ShardSnapshot, ShardWriter,
     ShardWriterConfig, TOMBSTONE,
@@ -953,14 +954,10 @@ impl StorageBase {
             ))),
             ..Default::default()
         };
-        let observer = config.observer.clone();
         let writer = Arc::new(
-            lance::dataset::mem_wal::observer::observe_write_phase(
-                observer.as_deref(),
-                lance::dataset::mem_wal::observer::WritePhase::WriterOpen,
-                self.dataset.mem_wal_writer(self.write_shard, config),
-            )
-            .await?,
+            self.dataset
+                .mem_wal_writer(self.write_shard, config)
+                .await?,
         );
         *guard = Some(writer.clone());
         Ok(writer)
@@ -1023,6 +1020,7 @@ impl StorageBase {
         let manifest_store = ShardManifestStore::new(
             self.dataset.object_store(None).await?,
             &self.dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&self.dataset).await?,
             self.write_shard,
             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
         );
@@ -1236,6 +1234,7 @@ impl StorageBase {
         let manifest_store = ShardManifestStore::new(
             self.dataset.object_store(None).await?,
             &self.dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&self.dataset).await?,
             self.write_shard,
             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
         );
@@ -1254,6 +1253,7 @@ impl StorageBase {
         let manifest_store = ShardManifestStore::new(
             self.dataset.object_store(None).await?,
             &self.dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&self.dataset).await?,
             self.write_shard,
             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
         );
@@ -1328,6 +1328,7 @@ impl StorageBase {
         let manifest_store = ShardManifestStore::new(
             object_store,
             &branch_location.path,
+            &mem_wal_dir_id(&self.dataset).await?,
             self.write_shard,
             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
         );
@@ -1624,6 +1625,7 @@ impl StorageBase {
         let retirements = crate::wal_retirement::record(
             self.dataset.object_store(None).await?,
             &self.dataset.branch_location().path,
+            &mem_wal_dir_id(&self.dataset).await?,
             self.write_shard,
             retiring,
         )
@@ -1632,6 +1634,7 @@ impl StorageBase {
         let drain_store = ShardManifestStore::new(
             self.dataset.object_store(None).await?,
             &self.dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&self.dataset).await?,
             self.write_shard,
             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
         );
@@ -1720,7 +1723,6 @@ impl StorageBase {
             }
             (None, None) => None,
         };
-        let base_uri = self.dataset.uri().trim_end_matches('/').to_string();
         let mut merged_generations: HashSet<u64> = HashSet::new();
         let mut merged_paths: Vec<String> = Vec::new();
         let mut generation_batches: Vec<(u64, Vec<RecordBatch>)> = Vec::new();
@@ -1743,10 +1745,9 @@ impl StorageBase {
         };
 
         'generations: for flushed in manifest.sstables.iter().take(budget) {
-            let gen_uri = format!(
-                "{}/_mem_wal/{}/{}",
-                base_uri, self.write_shard, flushed.path
-            );
+            let gen_uri = self
+                .flushed_generation_uri(self.write_shard, &flushed.path)
+                .await?;
             let gen_dataset = Self::load_with_options(
                 &gen_uri,
                 self.storage_options.clone(),
@@ -2580,12 +2581,13 @@ impl StorageBase {
     }
 
     /// Absolute URI of one flushed generation's dataset.
-    #[must_use]
-    pub fn flushed_generation_uri(&self, shard_id: Uuid, path: &str) -> String {
-        format!(
-            "{}/_mem_wal/{shard_id}/{path}",
-            self.dataset.uri().trim_end_matches('/')
-        )
+    pub async fn flushed_generation_uri(&self, shard_id: Uuid, path: &str) -> LanceResult<String> {
+        Ok(sstable_uri(
+            self.dataset.uri(),
+            &mem_wal_dir_id(&self.dataset).await?,
+            &shard_id,
+            path,
+        ))
     }
 
     /// Open a flushed generation dataset, inheriting the base dataset's session
@@ -2619,6 +2621,7 @@ impl StorageBase {
         }
         let object_store = self.dataset.object_store(None).await?;
         let branch_path = self.dataset.branch_location().path.clone();
+        let dir_id: Arc<str> = Arc::from(mem_wal_dir_id(&self.dataset).await?);
         let shard_ids = self.dataset.list_mem_wal_latest_shard_ids().await?;
         let warn_at = self.pending_generations_warn;
         let max_at = self.pending_generations_max;
@@ -2628,11 +2631,13 @@ impl StorageBase {
             .map(|shard_id| {
                 let object_store = object_store.clone();
                 let branch_path = branch_path.clone();
+                let dir_id = dir_id.clone();
                 let uri = uri.clone();
                 async move {
                     let manifest_store = ShardManifestStore::new(
                         object_store,
                         &branch_path,
+                        &dir_id,
                         shard_id,
                         DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
                     );
@@ -2733,14 +2738,15 @@ impl StorageBase {
     /// Count rows in all immutable flushed-generation datasets using metadata
     /// reads rather than a payload scan.
     pub async fn pending_wal_rows(&self, snapshots: &[ShardSnapshot]) -> LanceResult<u64> {
-        let generation_paths: Vec<String> = snapshots
-            .iter()
-            .flat_map(|snapshot| {
-                snapshot.sstables.iter().map(|generation| {
+        let mut generation_paths = Vec::new();
+        for snapshot in snapshots {
+            for generation in &snapshot.sstables {
+                generation_paths.push(
                     self.flushed_generation_uri(snapshot.shard_id, &generation.path)
-                })
-            })
-            .collect();
+                        .await?,
+                );
+            }
+        }
         let session = self.dataset.session();
         let storage_options = self.storage_options.clone();
 
@@ -3508,6 +3514,20 @@ async fn rebase_wal_read_snapshot(
         }
     }
     Ok(true)
+}
+
+/// Names the directory of this dataset's write-ahead log.
+///
+/// Since Lance 15 each initialization of the MemWAL has a directory of its own,
+/// `_{dir_id}_mem_wal`; an empty id is the `_mem_wal` of older tables. Every path
+/// into the log has to go through this id: the wrong directory looks like a log
+/// without entries, not like an error.
+pub(crate) async fn mem_wal_dir_id(dataset: &Dataset) -> LanceResult<String> {
+    Ok(dataset
+        .mem_wal_index_details()
+        .await?
+        .map(|details| details.dir_id)
+        .unwrap_or_default())
 }
 
 /// Derive the MemWAL shard UUID a server instance writes to from its stable

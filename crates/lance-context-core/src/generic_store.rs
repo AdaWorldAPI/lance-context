@@ -609,7 +609,8 @@ impl GenericStore {
             for generation in &snapshot.sstables {
                 let path = self
                     .base
-                    .flushed_generation_uri(snapshot.shard_id, &generation.path);
+                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                    .await?;
                 let source = StorageBase::load_with_options(
                     &path,
                     self.base.storage_options.clone(),
@@ -1216,7 +1217,9 @@ mod tests {
                         paths.push(
                             writer
                                 .base
-                                .flushed_generation_uri(snapshot.shard_id, &generation.path),
+                                .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                                .await
+                                .unwrap(),
                         );
                     }
                 }
@@ -1293,7 +1296,9 @@ mod tests {
                             for generation in &snapshot.sstables {
                                 let path = reader
                                     .base
-                                    .flushed_generation_uri(snapshot.shard_id, &generation.path);
+                                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                                    .await
+                                    .unwrap();
                                 tokio::time::timeout(std::time::Duration::from_secs(30), async {
                                     while std::path::Path::new(&path).exists() {
                                         tokio::time::sleep(std::time::Duration::from_millis(10))

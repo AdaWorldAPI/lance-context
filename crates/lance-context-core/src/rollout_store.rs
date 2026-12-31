@@ -1086,7 +1086,9 @@ impl RolloutStore {
         for snapshot in snapshots {
             for generation in snapshot.sstables {
                 let wal_source = Some((snapshot.shard_id, generation.generation));
-                let uri = self.flushed_generation_uri(snapshot.shard_id, &generation.path);
+                let uri = self
+                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                    .await?;
                 sources.push(self.open_flushed_dataset(&uri).await.inspect_err(|error| {
                     report_source_failure("open", "wal", wal_source, error);
                 })?);
@@ -1419,7 +1421,9 @@ impl RolloutStore {
 
         for snapshot in snapshots {
             for generation in snapshot.sstables {
-                let uri = self.flushed_generation_uri(snapshot.shard_id, &generation.path);
+                let uri = self
+                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                    .await?;
                 let dataset = self.open_flushed_dataset(&uri).await?;
                 Self::append_non_blob_records_from_dataset(
                     dataset,
@@ -1496,8 +1500,10 @@ impl RolloutStore {
         let mut generation_uris = Vec::new();
         for snapshot in shard_snapshots {
             for generation in snapshot.sstables {
-                generation_uris
-                    .push(self.flushed_generation_uri(snapshot.shard_id, &generation.path));
+                generation_uris.push(
+                    self.flushed_generation_uri(snapshot.shard_id, &generation.path)
+                        .await?,
+                );
             }
         }
         let mut generation_rows = stream::iter(generation_uris)
@@ -1935,14 +1941,15 @@ impl RolloutStore {
                 // bounded concurrency and take the first hit; tolerate a generation that
                 // was concurrently merged away (NotFound) instead of failing the request.
                 let snapshots = self.wal_shard_snapshots().await?;
-                let uris: Vec<String> = snapshots
-                    .iter()
-                    .flat_map(|snapshot| {
-                        snapshot.sstables.iter().map(|generation| {
+                let mut uris = Vec::new();
+                for snapshot in &snapshots {
+                    for generation in &snapshot.sstables {
+                        uris.push(
                             self.flushed_generation_uri(snapshot.shard_id, &generation.path)
-                        })
-                    })
-                    .collect();
+                                .await?,
+                        );
+                    }
+                }
 
                 let mut hits = stream::iter(uris)
                     .map(|uri| async move {
@@ -2034,8 +2041,8 @@ impl RolloutStore {
         Ok(None)
     }
 
-    fn flushed_generation_uri(&self, shard_id: Uuid, path: &str) -> String {
-        self.base.flushed_generation_uri(shard_id, path)
+    async fn flushed_generation_uri(&self, shard_id: Uuid, path: &str) -> LanceResult<String> {
+        self.base.flushed_generation_uri(shard_id, path).await
     }
 
     async fn open_flushed_dataset(&self, uri: &str) -> LanceResult<Dataset> {

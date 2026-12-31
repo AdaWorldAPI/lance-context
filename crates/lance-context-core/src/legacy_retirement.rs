@@ -37,6 +37,7 @@ pub async fn snapshot_retired_writer(
     let manifests = ShardManifestStore::new(
         dataset.object_store(None).await?,
         &dataset.branch_location().path,
+        &crate::store_base::mem_wal_dir_id(&dataset).await?,
         shard,
         16,
     );
@@ -96,6 +97,7 @@ pub async fn fence_retired_writer(
         let manifests = ShardManifestStore::new(
             dataset.object_store(None).await?,
             &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await?,
             shard,
             16,
         );
@@ -117,8 +119,11 @@ pub async fn fence_retired_writer(
 // conservatively retries through refresh_latest on the next completion.
 async fn require_unpublished_shard(dataset: &lance::Dataset, shard: uuid::Uuid) -> Result<()> {
     let store = dataset.object_store(None).await?;
-    let prefix =
-        lance::dataset::mem_wal::util::shard_base_path(&dataset.branch_location().path, &shard);
+    let prefix = lance::dataset::mem_wal::util::shard_base_path(
+        &dataset.branch_location().path,
+        &crate::store_base::mem_wal_dir_id(dataset).await?,
+        &shard,
+    );
     let mut objects = store.inner.list(Some(&prefix));
     if objects
         .try_next()
