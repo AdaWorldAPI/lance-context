@@ -63,10 +63,13 @@ async fn cold_context_and_datagen_retirements_recover_without_dataset_open() {
         assert_eq!(intents.len(), 1);
         let generation_files: Vec<_> = store
             .inner
-            .list(Some(&root.clone().join("_mem_wal")))
+            .list(Some(&root))
             .try_filter(|meta| {
                 let path = meta.location.to_string();
-                futures::future::ready(path.contains("_gen_") || path.contains("/gen_"))
+                futures::future::ready(
+                    path.contains("_mem_wal/")
+                        && (path.contains("_gen_") || path.contains("/gen_")),
+                )
             })
             .try_collect()
             .await

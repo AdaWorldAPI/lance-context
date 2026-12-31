@@ -2,5 +2,3 @@
 members=["crates/lance-context-core","crates/lance-context-api"]
 resolver="2"
 [workspace.package]
-edition="2021"
-license="Apache-2.0"

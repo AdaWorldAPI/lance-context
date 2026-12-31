@@ -93,7 +93,12 @@ async fn wait_gen_dirs_on_disk(dataset_dir: &Path, expected: usize) -> usize {
 }
 
 fn count_gen_dirs_on_disk(dataset_dir: &Path) -> usize {
-    let mem_wal = dataset_dir.join("_mem_wal");
+    // Lance 15 gives every log its own `_{id}_mem_wal` directory.
+    let mem_wal = std::fs::read_dir(dataset_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().ends_with("_mem_wal"))
+        .expect("the table must have a log directory");
     let mut count = 0;
     if let Ok(shards) = std::fs::read_dir(&mem_wal) {
         for shard in shards.flatten() {

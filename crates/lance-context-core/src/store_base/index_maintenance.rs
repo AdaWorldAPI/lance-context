@@ -392,10 +392,9 @@ mod tests {
             .iter()
             .find(|index| index.name == ID_INDEX_NAME)
             .unwrap();
-        assert!(
-            index.dataset_version < before,
-            "reuse the existing sorted segment instead of rebuilding covered rows"
-        );
+        // Lance 15 stamps a merged segment with the current version, so that says
+        // nothing about reuse; `tests/native_btree_reuse.rs` counts the rows read.
+        assert_eq!(index.dataset_version, before);
         assert!(store
             .dataset()
             .unindexed_fragments(ID_INDEX_NAME)

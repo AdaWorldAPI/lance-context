@@ -19,7 +19,8 @@ mod tests;
 /// The immutable old pages remain valid for retained snapshots; the new rows
 /// are scanned until a later index build. No address translation is asserted.
 pub fn withdraws_zone_map_coverage(index: &lance_table::format::IndexMetadata) -> bool {
-    index.index_version == 0
+    // Lance 15 writes version 1, which only stores NaN bounds differently.
+    matches!(index.index_version, 0 | 1)
         && index.index_details.as_ref().is_some_and(|details| {
             details
                 .to_msg::<lance_index::pbold::ZoneMapIndexDetails>()
