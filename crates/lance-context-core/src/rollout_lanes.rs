@@ -6,11 +6,11 @@
 //! before anything is landed, so nothing is detected from text: the key,
 //! the sequence order and the reward land as signed 32-bit lanes from their
 //! values (`Datum::Int`, never rendered to text), and the problem, rollout
-//! and grader land as text-code lanes. A GRPO group is one VRL recipe over the
-//! table: drop every row whose `problem` is not the group's, project the
-//! lanes, and let mask-risc fold the drop as one mask (#2177, #2178). Text
-//! cells come back as codes and are decoded only when a caller asks for a
-//! [`Grade`], the one place a value is built.
+//! and grader land as text-code lanes. A GRPO group is one plane: the
+//! problem's name is resolved to its code once, and the rows that hold it fold
+//! to one bit each. The group's cells are read where the lanes lie, under that
+//! plane and the lane's own presence. Text cells are codes and are decoded only
+//! when a caller asks for a [`Grade`], the one place a value is built.
 //!
 //! [`disagreements`] is the shared read algebra for verdicts: an xlog cube
 //! over the accepted and the rejected (thought, evaluator) pairs, answering
@@ -18,14 +18,13 @@
 //! its terminal, never with a row set.
 //!
 //! No DataFusion scanner and no JSON are on this path. The test
-//! `the_lanes_path_names_no_scanner_or_json` checks this module's own source.
+//! `the_lanes_path_names_no_scanner_json_or_program_text` checks this module's own source.
 
 use lance_graph_contract::pg_row::{AbsentAs, LaneEncoding, PgType};
-use lance_graph_dt64::dr::{LocalMap, MapTable, Width};
-use lance_graph_intake::{
-    ColumnConfig, Datum, IntakeRefusal, IntakeView, Owner, ShapeConfig, Table,
-};
-use lance_graph_vrl::{Recipe, Refusal as RecipeRefusal, Rows, Witness};
+use lance_graph_dt64::dr::{Frame, LocalMap, MapTable, Width};
+use lance_graph_intake::{ColumnConfig, Datum, IntakeRefusal, ShapeConfig, Table};
+use lance_graph_mask_risc::LaneRef;
+use lance_graph_quack::bind::table;
 use lance_graph_xlog::cube::{Cube, CubeRefusal};
 
 use crate::RolloutRecord;
@@ -44,12 +43,9 @@ pub const REWARD_SCALE: f32 = 1000.0;
 #[derive(Debug, Clone, PartialEq)]
 pub enum LanesRefusal {
     Intake(IntakeRefusal),
-    Recipe(RecipeRefusal),
     Cube(CubeRefusal),
     /// A reward that is not finite or does not fit the thousandths lane.
     Reward(String),
-    /// A group key that cannot be written as a recipe literal.
-    GroupKey(String),
     /// The landed table does not hold the expected lanes.
     Shape(&'static str),
 }
@@ -57,12 +53,6 @@ pub enum LanesRefusal {
 impl From<IntakeRefusal> for LanesRefusal {
     fn from(e: IntakeRefusal) -> Self {
         Self::Intake(e)
-    }
-}
-
-impl From<RecipeRefusal> for LanesRefusal {
-    fn from(e: RecipeRefusal) -> Self {
-        Self::Recipe(e)
     }
 }
 
@@ -129,28 +119,55 @@ fn declared() -> ShapeConfig {
     }
 }
 
+/// What one rollout row lands, borrowed from whoever holds it.
+#[derive(Clone, Copy)]
+pub(crate) struct Landing<'a> {
+    pub problem: &'a str,
+    pub rollout: &'a str,
+    pub seq: i32,
+    pub grader: Option<&'a str>,
+    pub reward: Option<f32>,
+}
+
 impl RolloutLanes {
-    /// Land `records` as typed lanes. Row `i` gets key `i + 1`. The landing
-    /// is the one step that reads the records; numbers are placed from their
-    /// values and text is borrowed from the records, so nothing is rendered
-    /// to text and parsed back. Reads never decode the records back.
+    /// Land `records` as typed lanes. Row `i` gets key `i + 1`. Rows that lie
+    /// in a store are landed from its columns instead
+    /// ([`RolloutStore::lanes`](crate::RolloutStore::lanes)).
     pub fn land(name: &str, records: &[RolloutRecord]) -> Result<Self, LanesRefusal> {
-        let mut rows: Vec<Vec<Option<Datum<'_>>>> = Vec::with_capacity(records.len());
-        for (i, r) in records.iter().enumerate() {
-            rows.push(vec![
+        Self::land_rows(
+            name,
+            records.iter().map(|r| Landing {
+                problem: &r.problem_id,
+                rollout: &r.rollout_id,
+                seq: r.sequence_order,
+                grader: r.grader_id.as_deref(),
+                reward: r.reward,
+            }),
+        )
+    }
+
+    /// The one landing: numbers are placed from their values and text is
+    /// borrowed, so nothing is rendered to text and parsed back.
+    pub(crate) fn land_rows<'a>(
+        name: &str,
+        rows: impl Iterator<Item = Landing<'a>>,
+    ) -> Result<Self, LanesRefusal> {
+        let cells = rows.enumerate().map(|(i, r)| {
+            Ok(vec![
                 Some(Datum::Int(i as i64 + 1)),
-                Some(Datum::Text(&r.problem_id)),
-                Some(Datum::Text(&r.rollout_id)),
-                Some(Datum::Int(i64::from(r.sequence_order))),
-                r.grader_id.as_deref().map(Datum::Text),
+                Some(Datum::Text(r.problem)),
+                Some(Datum::Text(r.rollout)),
+                Some(Datum::Int(i64::from(r.seq))),
+                r.grader.map(Datum::Text),
                 r.reward
                     .map(milli)
                     .transpose()?
                     .map(|m| Datum::Int(i64::from(m))),
-            ]);
-        }
+            ])
+        });
+        let cells = cells.collect::<Result<Vec<_>, LanesRefusal>>()?;
         let mut table = Table::from_rows(name, ROLLOUT_LANES_CLASS, &COLUMNS, &[], &declared())?;
-        table.append_values(&rows)?;
+        table.append_values(&cells)?;
         Ok(Self { table })
     }
 
@@ -172,126 +189,140 @@ impl RolloutLanes {
         self.table.len() == 0
     }
 
-    fn witness(&self) -> Witness<'_, IntakeView, Owner> {
-        let w = self.table.witness();
-        Witness {
-            binding: w.binding,
-            store: w.store,
-            view: w.view,
-            frames: w.frames,
-            source: w.source,
-        }
-    }
-
-    /// The rows of one GRPO group, in row order: one recipe, folded as one
-    /// mask, answered positionally.
+    /// The rows of one GRPO group, in row order, as one plane over the lanes.
+    /// A problem no row has gives an empty group.
     pub fn group(&self, problem_id: &str) -> Result<Group<'_>, LanesRefusal> {
-        if problem_id.contains(['"', '\\', '\n', '\r', ';', '{', '}']) {
-            return Err(LanesRefusal::GroupKey(problem_id.to_owned()));
-        }
-        let src = format!(
-            ".p = .properties.problem.value\n\
-             if .p != \"{problem_id}\" {{ abort }}\n\
-             del(.p)\n\
-             .rollout = .properties.rollout.value\n\
-             .grader = .properties.grader.value\n\
-             .seq = .properties.seq.value\n\
-             .reward = .properties.reward.value"
-        );
+        let ask = table(self.table.name()).where_eq("problem", problem_id);
+        let plane = self.table.plane_bound(&self.table.bind(&ask)?)?;
         let w = self.table.witness();
-        let class = lance_graph_dt64::view_class(w.binding.class());
-        let frame = self.table.frame();
-        let recipe = Recipe::compile(&src, w.view, class)?
-            .resolve_text(&frame, |iri, text| self.table.code_for(&frame, iri, text))?;
-        let rows = recipe.materialize_rows(&self.witness())?;
-        let col = |n: &str| rows.names().iter().position(|x| x == n);
-        let (Some(rollout), Some(grader), Some(seq), Some(reward)) =
-            (col("rollout"), col("grader"), col("seq"), col("reward"))
-        else {
-            return Err(LanesRefusal::Shape("group lanes"));
-        };
+        let mut lanes = w
+            .binding
+            .borrow_all_present(w.store, w.view, w.frames, w.source)
+            .map_err(|_| LanesRefusal::Shape("group lanes"))?
+            .map(|lane| lane.map(|(_, lane, present)| Cells { lane, present }))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| LanesRefusal::Shape("group lanes"))?
+            .into_iter()
+            .skip(2);
+        let mut next = || lanes.next().ok_or(LanesRefusal::Shape("group lanes"));
         Ok(Group {
-            lanes: self,
-            rows,
-            cols: [rollout, grader, seq, reward],
+            table: &self.table,
+            frame: self.table.frame(),
+            plane,
+            rollout: next()?,
+            seq: next()?,
+            grader: next()?,
+            reward: next()?,
         })
     }
 }
 
-/// The positions of one group and the lanes read at them. Holds no values.
+/// One lane with the plane that says where it holds a value.
+struct Cells<'t> {
+    lane: LaneRef<'t>,
+    present: &'t [u64],
+}
+
+impl Cells<'_> {
+    fn is_present(&self, at: usize) -> bool {
+        self.present[at / 64] >> (at % 64) & 1 == 1
+    }
+
+    /// The text code at `at`, or `None` when the cell is absent.
+    fn code(&self, at: usize) -> Option<u32> {
+        match self.lane {
+            LaneRef::U32(lane) if self.is_present(at) => Some(lane[at]),
+            _ => None,
+        }
+    }
+
+    fn number(&self, at: usize) -> Option<i32> {
+        match self.lane {
+            LaneRef::I32(lane) if self.is_present(at) => Some(lane[at]),
+            _ => None,
+        }
+    }
+}
+
+/// One group: a bit for every row of the table, and the lanes it is read on.
+/// Holds no values and no list of rows.
 pub struct Group<'t> {
-    lanes: &'t RolloutLanes,
-    rows: Rows<'t>,
-    /// rollout, grader, seq, reward
-    cols: [usize; 4],
+    table: &'t Table,
+    frame: Frame,
+    plane: Vec<u64>,
+    rollout: Cells<'t>,
+    seq: Cells<'t>,
+    grader: Cells<'t>,
+    reward: Cells<'t>,
 }
 
 impl Group<'_> {
     /// The number of rows in the group.
     pub fn len(&self) -> usize {
-        self.rows.len()
+        self.plane.iter().map(|w| w.count_ones() as usize).sum()
     }
 
     /// True when the group has no rows.
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.plane.iter().all(|&w| w == 0)
     }
 
-    /// The text code of a cell, or `None` when it is absent.
-    fn code(&self, row: usize, col: usize) -> Option<u32> {
-        self.rows
-            .present(row, col)
-            .then(|| self.rows.get(row, col).as_code())
-            .flatten()
+    /// The group as bits: bit `p` is the row at position `p` of the table.
+    pub fn plane(&self) -> &[u64] {
+        &self.plane
     }
 
-    fn number(&self, row: usize, col: usize) -> Option<i32> {
-        self.rows
-            .present(row, col)
-            .then(|| self.rows.get(row, col).as_i32())
-            .flatten()
+    /// The positions of the group's rows, ascending, read off the plane.
+    fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.plane.iter().enumerate().flat_map(|(i, &word)| {
+            std::iter::successors((word != 0).then_some(word), |w| {
+                let rest = w & (w - 1);
+                (rest != 0).then_some(rest)
+            })
+            .map(move |w| i * 64 + w.trailing_zeros() as usize)
+        })
     }
 
     /// (rollout code, grader code, reward thousandths) per row, as the
     /// table's own codes: the input to [`disagreements`] on the cold side.
     /// Rows without a grader or a reward are skipped; they carry no verdict.
     pub fn verdict_codes(&self) -> Vec<(u32, u32, i32)> {
-        let [rollout, grader, _, reward] = self.cols;
-        (0..self.rows.len())
-            .filter_map(|r| {
+        self.positions()
+            .filter_map(|at| {
                 Some((
-                    self.code(r, rollout)?,
-                    self.code(r, grader)?,
-                    self.number(r, reward)?,
+                    self.rollout.code(at)?,
+                    self.grader.code(at)?,
+                    self.reward.number(at)?,
                 ))
             })
             .collect()
     }
 
+    fn text(&self, column: &str, code: u32) -> Option<String> {
+        self.table.code_key_at(&self.frame, column, code)
+    }
+
     /// Decode a rollout code through the table's code table, under the frame
     /// the group was read in.
     pub fn rollout_of(&self, code: u32) -> Option<String> {
-        self.lanes
-            .table
-            .code_key_at(self.rows.frame(), "rollout", code)
+        self.text("rollout", code)
     }
 
     /// Build the group's grades: the one place values are materialized.
     pub fn grades(&self) -> Vec<Grade> {
-        let [rollout, grader, seq, reward] = self.cols;
-        let text = |r: usize, c: usize, name: &str| {
-            self.code(r, c)
-                .and_then(|code| self.lanes.table.code_key_at(self.rows.frame(), name, code))
-        };
-        (0..self.rows.len())
-            .map(|r| Grade {
-                rollout_id: text(r, rollout, "rollout").unwrap_or_default(),
-                grader_id: text(r, grader, "grader"),
-                sequence_order: self.number(r, seq).unwrap_or_default(),
-                reward_milli: match self.rows.present(r, reward) {
-                    true => self.rows.get(r, reward).as_i32(),
-                    false => None,
-                },
+        self.positions()
+            .map(|at| Grade {
+                rollout_id: self
+                    .rollout
+                    .code(at)
+                    .and_then(|code| self.text("rollout", code))
+                    .unwrap_or_default(),
+                grader_id: self
+                    .grader
+                    .code(at)
+                    .and_then(|code| self.text("grader", code)),
+                sequence_order: self.seq.number(at).unwrap_or_default(),
+                reward_milli: self.reward.number(at),
             })
             .collect()
     }
@@ -344,10 +375,10 @@ pub fn disagreements(
 
 #[cfg(test)]
 mod tests {
-    /// FAILS IF: the lanes path gains a DataFusion scanner, a SQL session or a
-    /// JSON round trip. The check reads this module's code above the tests.
+    /// FAILS IF: the lanes path gains a DataFusion scanner, a SQL session, a
+    /// JSON round trip or a program written as text. The check reads this module's code above the tests.
     #[test]
-    fn the_lanes_path_names_no_scanner_or_json() {
+    fn the_lanes_path_names_no_scanner_json_or_program_text() {
         let src = include_str!("rollout_lanes.rs");
         let code = src.split("#[cfg(test)]").next().unwrap_or(src);
         for banned in [
@@ -357,6 +388,8 @@ mod tests {
             "scanner",
             "serde_json",
             "RecordBatch",
+            "format!",
+            "Recipe",
         ] {
             let hits = code
                 .lines()

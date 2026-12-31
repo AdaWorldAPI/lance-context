@@ -5,7 +5,7 @@
 
 use chrono::{TimeZone, Utc};
 use lance_context_core::rollout_lanes::{Grade, RolloutLanes};
-use lance_context_core::{RolloutRecord, ROLE_ASSISTANT, ROLE_GRADE};
+use lance_context_core::{RolloutRecord, RolloutStore, ROLE_ASSISTANT, ROLE_GRADE};
 
 fn grade(
     problem: &str,
@@ -111,4 +111,118 @@ fn absent_is_not_zero() {
     assert_eq!(grades[0].reward_milli, Some(0));
     assert_eq!(grades[1].grader_id.as_deref(), Some("e"));
     assert_eq!(grades[1].reward_milli, None);
+}
+
+/// A small generator, so a failure can be repeated from its seed.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (self.0 >> 33) % sides
+    }
+}
+
+/// `n` rows over four problems, some without a grader or a reward.
+fn random(dice: &mut Dice, n: usize) -> Vec<RolloutRecord> {
+    let row = |i, dice: &mut Dice| {
+        let problem = format!("p{}", dice.roll(4));
+        let rollout = format!("t{}", dice.roll(9));
+        let grader = (dice.roll(4) > 0).then(|| format!("e{}", dice.roll(3)));
+        let reward = dice.roll(2001) as f32 / 1000.0 - 1.0;
+        let mut r = grade(
+            &problem,
+            &rollout,
+            dice.roll(5) as i32,
+            grader.as_deref(),
+            reward,
+        );
+        r.id = format!("r{i}");
+        r.reward = r.reward.filter(|_| dice.roll(4) > 0);
+        r
+    };
+    (0..n).map(|i| row(i, dice)).collect()
+}
+
+/// What a loop over the records says a group's grades are.
+fn by_hand(records: &[RolloutRecord], problem: &str) -> Vec<Grade> {
+    let of = records.iter().filter(|r| r.problem_id == problem);
+    of.map(|r| Grade {
+        rollout_id: r.rollout_id.clone(),
+        grader_id: r.grader_id.clone(),
+        sequence_order: r.sequence_order,
+        reward_milli: r.reward.map(|v| (v * 1000.0).round() as i32),
+    })
+    .collect()
+}
+
+/// FAILS IF: a group is another set of rows, in another order or with other
+/// cells than a loop over the records finds. The sizes lie around the ends of
+/// a plane's words.
+#[test]
+fn a_group_is_what_a_loop_over_the_records_finds() {
+    let mut dice = Dice(7);
+    for n in [0, 1, 63, 64, 65, 128, 300] {
+        let records = random(&mut dice, n);
+        let lanes = RolloutLanes::land("r", &records).unwrap();
+        for problem in ["p0", "p1", "p2", "p3", "nobody"] {
+            let group = lanes.group(problem).unwrap();
+            let want = by_hand(&records, problem);
+            assert_eq!(group.grades(), want, "{n} rows, {problem}");
+            assert_eq!(
+                (group.len(), group.is_empty()),
+                (want.len(), want.is_empty())
+            );
+            let graded = |g: &&Grade| g.grader_id.is_some() && g.reward_milli.is_some();
+            assert_eq!(
+                group.verdict_codes().len(),
+                want.iter().filter(graded).count()
+            );
+        }
+    }
+}
+
+/// FAILS IF: lanes landed from the store's columns differ from lanes landed
+/// from its records, in a row, its order or a cell, also where a later write
+/// replaced a row.
+#[tokio::test]
+async fn lanes_from_columns_are_the_lanes_from_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("rollouts.lance");
+    let store = RolloutStore::open(uri.to_str().unwrap()).await.unwrap();
+    let mut dice = Dice(11);
+    assert!(store.lanes("r").await.unwrap().is_empty());
+    let mut records = random(&mut dice, 150);
+    store.add(&records).await.unwrap();
+    store.flush().await.unwrap();
+    // A second write replaces every third row and adds twenty.
+    let mut later = random(&mut dice, 170);
+    later.retain(|r| {
+        r.id[1..]
+            .parse::<usize>()
+            .is_ok_and(|i| i >= 150 || i % 3 == 0)
+    });
+    store.add(&later).await.unwrap();
+    store.flush().await.unwrap();
+    for new in later {
+        match records.iter_mut().find(|r| r.id == new.id) {
+            Some(old) => *old = new,
+            None => records.push(new),
+        }
+    }
+    let lanes = store.lanes("r").await.unwrap();
+    let listed = store.list(None, None).await.unwrap();
+    assert_eq!((lanes.len(), listed.len()), (170, 170));
+    for problem in ["p0", "p1", "p2", "p3"] {
+        let grades = lanes.group(problem).unwrap().grades();
+        assert_eq!(grades, by_hand(&listed, problem));
+        let mut sorted = (grades, by_hand(&records, problem));
+        let key = |g: &Grade| format!("{g:?}");
+        sorted.0.sort_by_key(key);
+        sorted.1.sort_by_key(key);
+        assert_eq!(sorted.0, sorted.1, "and both are what was written");
+    }
 }

@@ -1409,6 +1409,86 @@ impl RolloutStore {
             .await
     }
 
+    /// The store's rollouts as typed lanes, landed from its columns: five are
+    /// scanned, and no [`RolloutRecord`] is built. The rows are those of
+    /// [`Self::list`], in its order.
+    ///
+    /// # Errors
+    /// The scan failed, or a reward does not fit its lane.
+    #[cfg(feature = "lanes")]
+    pub async fn lanes(&self, name: &str) -> LanceResult<crate::rollout_lanes::RolloutLanes> {
+        self.base
+            .read_consistent(ListSource::All, |dataset, snapshots| {
+                self.lanes_snapshot(name, dataset, snapshots)
+            })
+            .await
+    }
+
+    #[cfg(feature = "lanes")]
+    async fn lanes_snapshot(
+        &self,
+        name: &str,
+        dataset: Dataset,
+        snapshots: Vec<ShardSnapshot>,
+    ) -> LanceResult<crate::rollout_lanes::RolloutLanes> {
+        use crate::rollout_lanes::{Landing, RolloutLanes};
+        let columns = [
+            "id",
+            "rollout_id",
+            "problem_id",
+            "sequence_order",
+            "grader_id",
+            "reward",
+        ]
+        .map(str::to_string);
+        let target_schema = Arc::new(projected_arrow_schema(&dataset, &columns)?);
+        let mut sources = vec![dataset];
+        for snapshot in snapshots {
+            for generation in snapshot.sstables {
+                let uri = self.flushed_generation_uri(snapshot.shard_id, &generation.path);
+                sources.push(self.open_flushed_dataset(&uri).await?);
+            }
+        }
+        let mut batches = Vec::new();
+        for dataset in &sources {
+            let mut scanner = dataset.scan();
+            scanner.project(&projected_column_refs(dataset, &columns))?;
+            let mut stream = scanner.try_into_stream().await?;
+            while let Some(batch) = stream.try_next().await? {
+                batches.push(align_batch_to_schema(batch, target_schema.clone())?);
+            }
+        }
+        // First-seen order, last-seen values, as in `list`.
+        let mut position = HashMap::new();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            let ids = column_as::<StringArray>(batch, "id")?;
+            let problems = column_as::<StringArray>(batch, "problem_id")?;
+            let rollouts = column_as::<StringArray>(batch, "rollout_id")?;
+            let seqs = column_as::<Int32Array>(batch, "sequence_order")?;
+            let graders = column_as_optional::<StringArray>(batch, "grader_id");
+            let rewards = column_as_optional::<Float32Array>(batch, "reward");
+            for row in 0..batch.num_rows() {
+                let landing = Landing {
+                    problem: problems.value(row),
+                    rollout: rollouts.value(row),
+                    seq: seqs.value(row),
+                    grader: graders.and_then(|a| a.is_valid(row).then(|| a.value(row))),
+                    reward: rewards.and_then(|a| a.is_valid(row).then(|| a.value(row))),
+                };
+                match position.entry(ids.value(row)) {
+                    std::collections::hash_map::Entry::Occupied(at) => rows[*at.get()] = landing,
+                    std::collections::hash_map::Entry::Vacant(at) => {
+                        at.insert(rows.len());
+                        rows.push(landing);
+                    }
+                }
+            }
+        }
+        RolloutLanes::land_rows(name, rows.into_iter())
+            .map_err(|e| ArrowError::InvalidArgumentError(format!("rollout lanes: {e:?}")).into())
+    }
+
     async fn list_non_blob_snapshot(
         &self,
         dataset: Dataset,

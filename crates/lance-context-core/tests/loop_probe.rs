@@ -6,14 +6,14 @@
 //! and an in-memory land (the chosen thought's rows become the next W0).
 //!
 //! Cold side: the cycle written as one GRPO group of rollout rows, read back
-//! through `rollout_lanes`: one recipe for the group, lanes read in place,
+//! through `rollout_lanes`: one plane for the group, lanes read in place,
 //! the same cube for the disagreement. No DataFusion, no JSON.
 //!
 //! The falsifier: the cold read must answer what the hot side computed.
 #![cfg(feature = "explore")]
 
 use chrono::{TimeZone, Utc};
-use lance_context_core::rollout_lanes::{disagreements, Grade, LanesRefusal, RolloutLanes};
+use lance_context_core::rollout_lanes::{disagreements, Grade, RolloutLanes};
 use lance_context_core::{RolloutRecord, ROLE_ASSISTANT, ROLE_GRADE};
 use lance_graph_act_r::{
     arbitrate, witness_matches, Lanes, Refusal as ActRefusal, Snapshot, LANES,
@@ -411,14 +411,15 @@ fn a_candidate_judged_on_another_w0_refuses_the_batch() {
     );
 }
 
-/// FAILS IF: a group key that would change the recipe's source is accepted.
+/// FAILS IF: a group key is more than a name: one that spells code selects
+/// nothing but the rows that carry exactly it.
 #[test]
-fn a_group_key_that_would_inject_recipe_source_is_refused() {
-    let lanes = RolloutLanes::land("r", &[grade("p", "t1", 1, Some("e1"), ACCEPT)]).unwrap();
-    assert!(matches!(
-        lanes.group("p\" { abort }\n.x = .key\nif .p == \"p"),
-        Err(LanesRefusal::GroupKey(_))
-    ));
-    assert_eq!(lanes.group("p").unwrap().len(), 1);
-    assert_eq!(lanes.group("q").unwrap().len(), 0);
+fn a_group_key_that_spells_code_is_only_a_name() {
+    let odd = "p\" { abort }\n.x = .key\nif .p == \"p";
+    let lanes = |problem| RolloutLanes::land("r", &[grade(problem, "t1", 1, Some("e1"), ACCEPT)]);
+    let plain = lanes("p").unwrap();
+    assert_eq!(plain.group("p").unwrap().len(), 1);
+    assert_eq!(plain.group("q").unwrap().len(), 0);
+    assert_eq!(plain.group(odd).unwrap().len(), 0);
+    assert_eq!(lanes(odd).unwrap().group(odd).unwrap().len(), 1);
 }
