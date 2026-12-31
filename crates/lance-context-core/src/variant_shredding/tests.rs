@@ -40,7 +40,7 @@ fn official_kernels_round_trip_null_missing_shapes_and_numeric_boundaries() {
     assert_eq!(decoded(&unshred_variant(&result).unwrap()), documents);
     assert!(result.is_null(1));
     assert!(!result.is_null(2));
-    let typed = result.typed_value_field().unwrap();
+    let typed = result.typed_value_column().unwrap();
     assert!(typed.is_valid(0));
     for row in [10, 11] {
         assert!(
@@ -59,7 +59,7 @@ fn dominant_text_is_stored_once_in_standard_typed_children() {
             .unwrap();
     let result = layout.shred(&input(&documents)).unwrap();
     let typed = result
-        .typed_value_field()
+        .typed_value_column()
         .unwrap()
         .as_any()
         .downcast_ref::<StructArray>()
@@ -79,8 +79,7 @@ fn dominant_text_is_stored_once_in_standard_typed_children() {
         .unwrap();
     assert_eq!(text.value(0), body);
     let residual = result
-        .value_field()
-        .unwrap()
+        .value_column()
         .as_any()
         .downcast_ref::<arrow_array::BinaryArray>()
         .unwrap();
@@ -225,7 +224,7 @@ fn type_drift_keeps_sibling_text_shredded_and_preserves_every_original_type() {
         documents[1..documents.len() - 1]
     );
     let typed = result
-        .typed_value_field()
+        .typed_value_column()
         .unwrap()
         .as_any()
         .downcast_ref::<StructArray>()
@@ -243,7 +242,7 @@ fn type_drift_keeps_sibling_text_shredded_and_preserves_every_original_type() {
         .downcast_ref::<StringArray>()
         .unwrap();
     for row in 0..documents.len() - 2 {
-        assert!(result.value_field().unwrap().is_null(row));
+        assert!(result.value_column().is_null(row));
         assert_eq!(text.value(row), body);
         assert!(body_field.column_by_name("value").unwrap().is_null(row));
     }

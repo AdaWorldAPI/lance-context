@@ -31,6 +31,9 @@ const PUBLICATION_TIMEOUT: Duration = Duration::from_secs(30);
 #[serde(deny_unknown_fields)]
 struct Intent {
     schema: u32,
+    /// The log's directory, see `store_base::mem_wal_dir_id`. Older intents have none.
+    #[serde(default)]
+    dir_id: String,
     shard: Uuid,
     generations: Vec<Generation>,
 }
@@ -52,6 +55,7 @@ impl Intent {
         if self.schema != 1
             || self.generations.is_empty()
             || self.generations.len() > MAX_GENERATIONS
+            || !self.dir_id.bytes().all(|c| c.is_ascii_hexdigit())
         {
             return Err(Error::io("Invalid WAL retirement intent header"));
         }
@@ -84,6 +88,7 @@ impl Intent {
 pub(crate) async fn record(
     store: Arc<ObjectStore>,
     root: &Path,
+    dir_id: &str,
     shard: Uuid,
     generations: Vec<Generation>,
 ) -> Result<Vec<Path>> {
@@ -91,6 +96,7 @@ pub(crate) async fn record(
     for chunk in generations.chunks(MAX_GENERATIONS) {
         let intent = Intent {
             schema: 1,
+            dir_id: dir_id.to_owned(),
             shard,
             generations: chunk.to_vec(),
         };
@@ -161,6 +167,7 @@ pub(crate) async fn recover_one(store: Arc<ObjectStore>, root: &Path, key: &Path
     let manifests = ShardManifestStore::new(
         store.clone(),
         root,
+        &intent.dir_id,
         intent.shard,
         crate::store_base::DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
     );
@@ -176,7 +183,8 @@ pub(crate) async fn recover_one(store: Arc<ObjectStore>, root: &Path, key: &Path
     }) {
         return Ok(false);
     }
-    let shard_root = root.clone().join("_mem_wal").join(intent.shard.to_string());
+    let shard_root =
+        lance::dataset::mem_wal::util::shard_base_path(root, &intent.dir_id, &intent.shard);
     let directories = intent
         .generations
         .into_iter()
@@ -249,7 +257,7 @@ mod tests {
             number: 1,
             path: "abcdef12_gen_1".into(),
         };
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         manifests
             .initialize_shard(0, Default::default())
             .await
@@ -297,6 +305,7 @@ mod tests {
         let tickets = record(
             delayed(&store, 6, 0),
             &root,
+            "",
             shard,
             vec![generation.clone()],
         )
@@ -336,12 +345,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn publication_deadline_preserves_manifest_and_allows_later_retry() {
         let (store, root, shard, generation) = publication_fixture().await;
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         let before = manifests.refresh_latest().await.unwrap().unwrap();
         let started = tokio::time::Instant::now();
         let error = record(
             delayed(&store, 31, 0),
             &root,
+            "",
             shard,
             vec![generation.clone()],
         )
@@ -365,7 +375,7 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        let tickets = record(store.clone(), &root, shard, vec![generation])
+        let tickets = record(store.clone(), &root, "", shard, vec![generation])
             .await
             .unwrap();
         assert!(!recover_one(store.clone(), &root, &tickets[0])
@@ -388,7 +398,7 @@ mod tests {
             number: 1,
             path: "abcdef12_gen_1".into(),
         };
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         manifests
             .initialize_shard(0, Default::default())
             .await
@@ -425,7 +435,7 @@ mod tests {
     }
 
     async fn drain(store: Arc<ObjectStore>, root: &Path, shard: Uuid) {
-        let manifests = ShardManifestStore::new(store, root, shard, 16);
+        let manifests = ShardManifestStore::new(store, root, "", shard, 16);
         manifests
             .commit_update(0, |current| {
                 let mut next = current.clone();
@@ -440,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn restart_discovers_intent_and_preserves_a_new_live_generation() {
         let (dir, store, root, shard, generation) = fixture().await;
-        let tickets = record(store.clone(), &root, shard, vec![generation.clone()])
+        let tickets = record(store.clone(), &root, "", shard, vec![generation.clone()])
             .await
             .unwrap();
         assert!(!recover_one(store.clone(), &root, &tickets[0])
@@ -453,7 +463,7 @@ mod tests {
             .is_ok());
         drain(store.clone(), &root, shard).await;
         let new_path = "fedcba98_gen_2";
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         manifests
             .commit_update(0, |current| {
                 let mut next = current.clone();
@@ -506,6 +516,7 @@ mod tests {
             assert!(record(
                 store.clone(),
                 &root,
+                "",
                 shard,
                 vec![Generation {
                     number: 1,
@@ -516,7 +527,7 @@ mod tests {
             .is_err());
         }
         let unknown = Uuid::new_v4();
-        let tickets = record(store.clone(), &root, unknown, vec![generation.clone()])
+        let tickets = record(store.clone(), &root, "", unknown, vec![generation.clone()])
             .await
             .unwrap();
         let data = data_path(&root, unknown, &generation.path);
@@ -531,7 +542,7 @@ mod tests {
     #[tokio::test]
     async fn interrupted_deletion_is_idempotent_and_bad_intent_does_not_block_good_one() {
         let (_dir, store, root, shard, generation) = fixture().await;
-        let tickets = record(store.clone(), &root, shard, vec![generation.clone()])
+        let tickets = record(store.clone(), &root, "", shard, vec![generation.clone()])
             .await
             .unwrap();
         drain(store.clone(), &root, shard).await;

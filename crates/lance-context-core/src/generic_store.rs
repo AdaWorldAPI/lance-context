@@ -387,7 +387,8 @@ impl GenericStore {
                         ID_COLUMN,
                         ListSource::All,
                         snapshots.clone(),
-                    );
+                    )
+                    .await?;
                     let scanner = batch_get_scanner(scanner, filter, columns)?;
                     let read = async {
                         let mut stream = scanner.try_into_stream().await?;
@@ -419,6 +420,7 @@ impl GenericStore {
                                     ListSource::All,
                                     snapshots.clone(),
                                 )
+                                .await?
                                 .project(&refs)?
                                 .filter_expr(col(ID_COLUMN).eq(lit(*id)));
                                 let mut stream = scanner.try_into_stream().await?;
@@ -500,7 +502,7 @@ impl GenericStore {
                 let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
                 let mut scanner = StorageBase::lsm_scanner_for_dataset(
                     &dataset, ID_COLUMN, ListSource::All, snapshots.clone(),
-                ).project(&refs)?;
+                ).await?.project(&refs)?;
                 if limit.is_some() || offset.is_some() {
                     scanner = scanner.limit(
                         map_i64_bound("limit", limit)?, map_i64_bound("offset", offset)?,
@@ -557,6 +559,7 @@ impl GenericStore {
         let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
         let mut scanner =
             StorageBase::lsm_scanner_for_dataset(&dataset, ID_COLUMN, ListSource::All, snapshots)
+                .await?
                 .project(&refs)?
                 .filter(filter)?;
         if limit.is_some() || offset.is_some() {
@@ -609,7 +612,8 @@ impl GenericStore {
             for generation in &snapshot.sstables {
                 let path = self
                     .base
-                    .flushed_generation_uri(snapshot.shard_id, &generation.path);
+                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                    .await?;
                 let source = StorageBase::load_with_options(
                     &path,
                     self.base.storage_options.clone(),
@@ -632,6 +636,7 @@ impl GenericStore {
                 ListSource::All,
                 snapshots.to_vec(),
             )
+            .await?
             .project(&refs)?
             .filter_expr(col(ID_COLUMN).eq(lit(id)));
             let mut stream = scanner.try_into_stream().await?;
@@ -663,6 +668,7 @@ impl GenericStore {
                     let scanner = StorageBase::lsm_scanner_for_dataset(
                         &dataset, ID_COLUMN, source, snapshots,
                     )
+                    .await?
                     .project(&refs)?;
                     let mut stream = scanner.try_into_stream().await?;
                     let mut rows = Vec::new();
@@ -684,6 +690,7 @@ impl GenericStore {
                 let scanner = self
                     .base
                     .lsm_scanner_for_source(source, snapshots)
+                    .await?
                     .project(&refs)?;
 
                 let mut stream = scanner.try_into_stream().await?;
@@ -1091,9 +1098,17 @@ mod tests {
             .unwrap();
         let store = original.base.dataset.object_store(None).await.unwrap();
         let root = original.base.dataset.branch_location().path.clone();
+        let dir_id = crate::store_base::mem_wal_dir_id(&original.base.dataset)
+            .await
+            .unwrap();
         let shard = uuid::Uuid::new_v4();
-        let manifests =
-            lance::dataset::mem_wal::ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = lance::dataset::mem_wal::ShardManifestStore::new(
+            store.clone(),
+            &root,
+            &dir_id,
+            shard,
+            16,
+        );
         manifests
             .initialize_shard(0, Default::default())
             .await
@@ -1110,6 +1125,7 @@ mod tests {
         let keys = crate::wal_retirement::record(
             store.clone(),
             &root,
+            &dir_id,
             shard,
             vec![crate::rollout_append::Generation {
                 number: 1,
@@ -1118,10 +1134,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let payload = root
-            .clone()
-            .join("_mem_wal")
-            .join(shard.to_string())
+        let payload = lance::dataset::mem_wal::util::shard_base_path(&root, &dir_id, &shard)
             .join("abcdef12_gen_1")
             .join("data")
             .join("payload");
@@ -1216,7 +1229,9 @@ mod tests {
                         paths.push(
                             writer
                                 .base
-                                .flushed_generation_uri(snapshot.shard_id, &generation.path),
+                                .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                                .await
+                                .unwrap(),
                         );
                     }
                 }
@@ -1293,7 +1308,9 @@ mod tests {
                             for generation in &snapshot.sstables {
                                 let path = reader
                                     .base
-                                    .flushed_generation_uri(snapshot.shard_id, &generation.path);
+                                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                                    .await
+                                    .unwrap();
                                 tokio::time::timeout(std::time::Duration::from_secs(30), async {
                                     while std::path::Path::new(&path).exists() {
                                         tokio::time::sleep(std::time::Duration::from_millis(10))
@@ -2186,6 +2203,7 @@ mod tests {
     /// Every LSM read samples each shard's pending-generation count. This is
     /// the signal that would have caught a store at 12k pending generations
     /// days before it OOMKilled its readers, so a read must emit it.
+    #[cfg(feature = "metrics")]
     #[test]
     fn reads_sample_pending_generations_per_shard() {
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};

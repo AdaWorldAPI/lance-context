@@ -135,8 +135,8 @@ async fn maintain(
             .unwrap();
     }
     let executions = capture.take();
-    // Measure the executed scan, not dataset_version (which is also retained
-    // by native merges), or the final row count (which a full rebuild preserves).
+    // Measure the executed scan, not dataset_version (which a merge renews as
+    // well), or the final row count (which a full rebuild preserves).
     let scanned: u64 = executions
         .iter()
         .filter(|e| e.plan.contains("Read"))
@@ -202,9 +202,7 @@ async fn unreadable_index_fails_preparation(key_entrypoint: bool, capture: &Capt
     };
     let error = result.expect_err("unreadable planned BTree work must not report success");
     assert!(
-        error
-            .to_string()
-            .contains("native BTree optimization produced no result"),
+        error.to_string().contains("Cannot open index 'id_idx'"),
         "{error}"
     );
     assert_eq!(Dataset::open(uri).await.unwrap().version().version, before);
@@ -284,17 +282,14 @@ async fn native_reuse_survives_repeated_compaction_deletes_and_updates() {
                 .await;
                 dataset = maintain(uri, key_entrypoint, &capture, 2).await;
                 cleanup_frag_reuse_index(&mut dataset).await.unwrap();
-                assert!(
-                    !dataset
-                        .frag_reuse_index()
-                        .await
-                        .unwrap()
-                        .unwrap()
-                        .details
-                        .versions
-                        .is_empty(),
-                    "native source versions still require this remapping history"
-                );
+                // Lance 15 stamps a merged segment with the current version, so
+                // nothing needs the remapping history any more. The snapshots
+                // read below prove that dropping it costs no answer.
+                assert!(dataset
+                    .frag_reuse_index()
+                    .await
+                    .unwrap()
+                    .is_none_or(|index| index.details.versions.is_empty()));
                 // Fresh sessions must still serve snapshots predating later
                 // appends, deletion masks, compactions, and cleanup attempts.
                 for (version, expected) in &retained {

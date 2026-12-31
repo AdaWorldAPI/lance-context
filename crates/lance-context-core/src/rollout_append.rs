@@ -366,6 +366,7 @@ async fn shard_store(dataset: &Dataset, shard: Uuid) -> Result<ShardManifestStor
     Ok(ShardManifestStore::new(
         dataset.object_store(None).await?,
         &dataset.branch_location().path,
+        &crate::store_base::mem_wal_dir_id(dataset).await?,
         shard,
         16,
     ))
@@ -404,8 +405,10 @@ pub(crate) async fn reconcile_shard(
             .collect();
         let object_store = dataset.object_store(None).await?;
         let branch = dataset.branch_location().path.clone();
+        let dir_id = crate::store_base::mem_wal_dir_id(dataset).await?;
         let retirements =
-            crate::wal_retirement::record(object_store.clone(), &branch, shard, retiring).await?;
+            crate::wal_retirement::record(object_store.clone(), &branch, &dir_id, shard, retiring)
+                .await?;
         let phase = crate::merge_write_scope::work_stage("wal_drain");
         crate::merge_write_scope::drain_generations(store, manifest.writer_epoch, generations)
             .await?;
@@ -431,24 +434,47 @@ pub async fn has_sealed_wal(
 /// Resolve the base's storage and WAL root once, then refresh each shard's latest
 /// manifest. Retain only the storage handle and path, so a long merge does not
 /// pin an obsolete base manifest. No watermarks or empty results are cached.
+/// A table whose log is not initialized yet is looked at again on each check,
+/// because the initialization decides the directory.
 pub struct SealedWalProbe {
+    uri: String,
+    session: Option<Arc<Session>>,
     store: Arc<lance_io::object_store::ObjectStore>,
     root: object_store::path::Path,
+    dir_id: Option<String>,
 }
 
 impl SealedWalProbe {
     pub async fn open(uri: &str, session: Option<Arc<Session>>) -> Result<Self> {
-        let dataset = StorageBase::load_with_options(uri, None, session).await?;
+        let dataset = StorageBase::load_with_options(uri, None, session.clone()).await?;
         Ok(Self {
+            uri: uri.to_string(),
+            session,
             store: dataset.object_store(None).await?,
             root: dataset.branch_location().path.clone(),
+            dir_id: Self::initialized(&dataset).await?,
         })
     }
 
+    /// The directory of the log, if there is one yet.
+    async fn initialized(dataset: &Dataset) -> Result<Option<String>> {
+        let details = dataset.mem_wal_index_details().await?;
+        Ok(details.map(|details| details.dir_id))
+    }
+
     pub async fn has_sealed_wal(&self, shard: &str) -> Result<bool> {
+        let dir_id = match &self.dir_id {
+            Some(dir_id) => dir_id.clone(),
+            None => {
+                let now =
+                    StorageBase::load_with_options(&self.uri, None, self.session.clone()).await?;
+                Self::initialized(&now).await?.unwrap_or_default()
+            }
+        };
         Ok(ShardManifestStore::new(
             self.store.clone(),
             &self.root,
+            &dir_id,
             derive_shard_id(Some(shard)),
             16,
         )
@@ -819,6 +845,7 @@ pub(crate) async fn commit_files(
         update_mode: None,
         inserted_rows_filter: None,
         updated_fragment_offsets: None,
+        mem_wal_dir_id: Some(crate::store_base::mem_wal_dir_id(dataset).await?),
     };
     // Even zero-retry Lance transactions can rebase before their first write.
     let version = dataset.version().version;
@@ -863,6 +890,7 @@ pub async fn stage_with_options(
     .checkout_version(plan.base_version)
     .await?;
     options.validate(&dataset)?;
+    let dir_id = crate::store_base::mem_wal_dir_id(&dataset).await?;
     let dataset_uri = dataset.uri().to_owned();
     let schema = options.schema.clone();
     let check_base_on_recovery = options.replay_policy == ReplayPolicy::CheckBaseOnRecovery;
@@ -885,12 +913,8 @@ pub async fn stage_with_options(
     let mut completed = 0;
     'generations: for generation in &plan.generations {
         let _phase = crate::merge_write_scope::work_stage("wal_read");
-        let path = format!(
-            "{}/_mem_wal/{}/{}",
-            uri.trim_end_matches('/'),
-            plan.shard,
-            generation.path
-        );
+        let path =
+            lance::dataset::mem_wal::util::sstable_uri(uri, &dir_id, &plan.shard, &generation.path);
         let source = StorageBase::load_with_options(
             &path,
             options.storage_options.clone(),
@@ -2028,9 +2052,14 @@ mod tests {
         let current = store.refresh_latest().await.unwrap().unwrap();
         // Remove only old metadata, retaining the exact latest version so that
         // normal WAL discovery and publication are still possible.
+        let log = lance::dataset::mem_wal::util::mem_wal_dir_name(
+            &crate::store_base::mem_wal_dir_id(&coordinator.dataset)
+                .await
+                .unwrap(),
+        );
         let manifest_dir = dir
             .path()
-            .join("_mem_wal")
+            .join(log)
             .join(shard.to_string())
             .join("manifest");
         let latest = format!("{:064b}.binpb", current.version.reverse_bits());
@@ -2266,9 +2295,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let generation = Dataset::open(&format!(
-            "{uri}/_mem_wal/{shard}/{}",
-            manifest.sstables[0].path
+        let generation = Dataset::open(&lance::dataset::mem_wal::util::sstable_uri(
+            uri,
+            &crate::store_base::mem_wal_dir_id(&base).await.unwrap(),
+            &shard,
+            &manifest.sstables[0].path,
         ))
         .await
         .unwrap();

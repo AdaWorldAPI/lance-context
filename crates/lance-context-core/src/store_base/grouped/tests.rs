@@ -1147,7 +1147,7 @@ async fn grouped_retirement_preserves_readers_and_records_every_shard() {
                     .prepared
                     .merged_paths
                     .iter()
-                    .map(|path| first.flushed_generation_uri(shard.manifest.shard_id, path))
+                    .map(|path| first.generation_on_disk(shard.manifest.shard_id, path))
             })
             .collect();
         assert_eq!(paths.len(), 2);

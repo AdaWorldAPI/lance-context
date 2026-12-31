@@ -332,18 +332,16 @@ impl DatagenStore {
     pub async fn get_blob(&self, event_id: &str) -> LanceResult<Option<Vec<u8>>> {
         self.base
             .read_consistent(crate::ListSource::All, |dataset, snapshots| async move {
-                let mut generations: Vec<(u64, String)> = snapshots
-                    .iter()
-                    .flat_map(|snapshot| {
-                        snapshot.sstables.iter().map(|generation| {
-                            (
-                                generation.generation,
-                                self.base
-                                    .flushed_generation_uri(snapshot.shard_id, &generation.path),
-                            )
-                        })
-                    })
-                    .collect();
+                let mut generations: Vec<(u64, String)> = Vec::new();
+                for snapshot in &snapshots {
+                    for generation in &snapshot.sstables {
+                        let uri = self
+                            .base
+                            .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                            .await?;
+                        generations.push((generation.generation, uri));
+                    }
+                }
                 generations.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
 
                 for (_, uri) in generations {
@@ -505,7 +503,8 @@ impl DatagenStore {
                     "event_id",
                     crate::ListSource::All,
                     snapshots,
-                );
+                )
+                .await?;
                 let scanner = match columns {
                     Some(columns) => {
                         let refs: Vec<&str> = columns.iter().map(String::as_str).collect();

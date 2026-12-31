@@ -14,7 +14,6 @@ pub(super) struct PublishedValues {
     // retaining a staging view or holding a lock during native reads.
     current_cut: Arc<Mutex<u64>>,
     cold: cold_points::ColdPoints,
-    memory: lance_core::memory::NativeMemory,
     membership: Arc<membership::Counters>,
 }
 
@@ -88,7 +87,6 @@ impl PublishedValues {
             cache,
             current_cut: Arc::new(Mutex::new(materialized)),
             cold: cold_points::ColdPoints::new(readers),
-            memory: session.native_memory(),
             membership: Arc::default(),
         }
     }

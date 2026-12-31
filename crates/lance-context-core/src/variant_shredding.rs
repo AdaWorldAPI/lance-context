@@ -195,15 +195,10 @@ impl AutoVariantLayout {
         let target = self.target_type()?;
         let input = unshred_variant(input)?;
         // VariantArray::try_value uses shallow, panicking binary decoding in
-        // Arrow 58. Keep full validation before either the kernel or the guard
+        // Arrow. Keep full validation before either the kernel or the guard
         // traverses externally supplied metadata/value buffers.
-        let metadata = cast(input.metadata_field(), &DataType::BinaryView)?;
-        let value = cast(
-            input
-                .value_field()
-                .ok_or_else(|| invalid("missing Variant value"))?,
-            &DataType::BinaryView,
-        )?;
+        let metadata = cast(input.metadata_column(), &DataType::BinaryView)?;
+        let value = cast(input.value_column(), &DataType::BinaryView)?;
         let metadata = metadata
             .as_any()
             .downcast_ref::<arrow_array::BinaryViewArray>()

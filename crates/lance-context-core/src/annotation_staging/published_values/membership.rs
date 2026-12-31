@@ -1,6 +1,5 @@
 //! Disposable positive membership in the existing bounded Session cache.
 use super::*;
-use lance_core::memory::{self, NativeMemoryKind, NativeReservation};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::Instant,
@@ -139,7 +138,6 @@ struct Member {
     lineage: Arc<()>,
     through: u64,
     // Borrowing an evicted entry retains admission, not a Dataset/reader pin.
-    _reservation: NativeReservation,
 }
 
 impl DeepSizeOf for Member {
@@ -215,20 +213,7 @@ impl PublishedValues {
         ) {
             return;
         }
-        let Some(bytes) = key.len().checked_add(512) else {
-            self.membership.refusals.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let Ok(mut reservation) =
-            memory::try_reserve_cache(&self.memory, NativeMemoryKind::Index, bytes)
-        else {
-            self.membership.refusals.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
         let key_copy = Box::<str>::from(key);
-        if let Some(reservation) = &mut reservation {
-            reservation.set_backed_bytes(bytes);
-        }
         cache
             .insert_with_key(
                 &MemberKey(key),
@@ -236,7 +221,6 @@ impl PublishedValues {
                     key: key_copy,
                     lineage: lineage.clone(),
                     through,
-                    _reservation: reservation,
                 }),
             )
             .await;

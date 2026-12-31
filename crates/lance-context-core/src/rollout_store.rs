@@ -1086,7 +1086,9 @@ impl RolloutStore {
         for snapshot in snapshots {
             for generation in snapshot.sstables {
                 let wal_source = Some((snapshot.shard_id, generation.generation));
-                let uri = self.flushed_generation_uri(snapshot.shard_id, &generation.path);
+                let uri = self
+                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                    .await?;
                 sources.push(self.open_flushed_dataset(&uri).await.inspect_err(|error| {
                     report_source_failure("open", "wal", wal_source, error);
                 })?);
@@ -1308,6 +1310,7 @@ impl RolloutStore {
                 source,
                 shard_snapshots.clone(),
             )
+            .await?
             .project(&["id"])?;
             if let Some(filter) = &filter {
                 scanner = scanner.filter(filter)?;
@@ -1419,7 +1422,9 @@ impl RolloutStore {
 
         for snapshot in snapshots {
             for generation in snapshot.sstables {
-                let uri = self.flushed_generation_uri(snapshot.shard_id, &generation.path);
+                let uri = self
+                    .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                    .await?;
                 let dataset = self.open_flushed_dataset(&uri).await?;
                 Self::append_non_blob_records_from_dataset(
                     dataset,
@@ -1496,8 +1501,10 @@ impl RolloutStore {
         let mut generation_uris = Vec::new();
         for snapshot in shard_snapshots {
             for generation in snapshot.sstables {
-                generation_uris
-                    .push(self.flushed_generation_uri(snapshot.shard_id, &generation.path));
+                generation_uris.push(
+                    self.flushed_generation_uri(snapshot.shard_id, &generation.path)
+                        .await?,
+                );
             }
         }
         let mut generation_rows = stream::iter(generation_uris)
@@ -1599,6 +1606,7 @@ impl RolloutStore {
                     ListSource::All,
                     shard_snapshots,
                 )
+                .await?
                 .project(&refs)?;
                 let mut stream = scanner.try_into_stream().await?;
 
@@ -1819,6 +1827,7 @@ impl RolloutStore {
             .collect::<Vec<_>>();
         let refs: Vec<&str> = columns.iter().map(String::as_str).collect();
         let scanner = StorageBase::lsm_scanner_for_dataset(&dataset, "id", source, shard_snapshots)
+            .await?
             .project(&refs)?
             .filter(&format!("id = '{}'", escaped_id))?;
         let mut stream = scanner.try_into_stream().await?;
@@ -1935,14 +1944,15 @@ impl RolloutStore {
                 // bounded concurrency and take the first hit; tolerate a generation that
                 // was concurrently merged away (NotFound) instead of failing the request.
                 let snapshots = self.wal_shard_snapshots().await?;
-                let uris: Vec<String> = snapshots
-                    .iter()
-                    .flat_map(|snapshot| {
-                        snapshot.sstables.iter().map(|generation| {
+                let mut uris = Vec::new();
+                for snapshot in &snapshots {
+                    for generation in &snapshot.sstables {
+                        uris.push(
                             self.flushed_generation_uri(snapshot.shard_id, &generation.path)
-                        })
-                    })
-                    .collect();
+                                .await?,
+                        );
+                    }
+                }
 
                 let mut hits = stream::iter(uris)
                     .map(|uri| async move {
@@ -2034,8 +2044,8 @@ impl RolloutStore {
         Ok(None)
     }
 
-    fn flushed_generation_uri(&self, shard_id: Uuid, path: &str) -> String {
-        self.base.flushed_generation_uri(shard_id, path)
+    async fn flushed_generation_uri(&self, shard_id: Uuid, path: &str) -> LanceResult<String> {
+        self.base.flushed_generation_uri(shard_id, path).await
     }
 
     async fn open_flushed_dataset(&self, uri: &str) -> LanceResult<Dataset> {
@@ -2815,9 +2825,17 @@ mod tests {
         let mut original = RolloutStore::open(uri).await.unwrap();
         let store = original.base.dataset.object_store(None).await.unwrap();
         let root = original.base.dataset.branch_location().path.clone();
+        let dir_id = crate::store_base::mem_wal_dir_id(&original.base.dataset)
+            .await
+            .unwrap();
         let shard = uuid::Uuid::new_v4();
-        let manifests =
-            lance::dataset::mem_wal::ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = lance::dataset::mem_wal::ShardManifestStore::new(
+            store.clone(),
+            &root,
+            &dir_id,
+            shard,
+            16,
+        );
         manifests
             .initialize_shard(0, Default::default())
             .await
@@ -2834,6 +2852,7 @@ mod tests {
         let keys = crate::wal_retirement::record(
             store.clone(),
             &root,
+            &dir_id,
             shard,
             vec![crate::rollout_append::Generation {
                 number: 1,
@@ -2842,10 +2861,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let payload = root
-            .clone()
-            .join("_mem_wal")
-            .join(shard.to_string())
+        let payload = lance::dataset::mem_wal::util::shard_base_path(&root, &dir_id, &shard)
             .join("abcdef12_gen_1")
             .join("data")
             .join("payload");
@@ -2891,7 +2907,9 @@ mod tests {
             .any(|snapshot| !snapshot.sstables.is_empty()));
         for snapshot in snapshots {
             for generation in &snapshot.sstables {
-                let path = reader.flushed_generation_uri(snapshot.shard_id, &generation.path);
+                let path = reader
+                    .base
+                    .generation_on_disk(snapshot.shard_id, &generation.path);
                 std::fs::remove_dir_all(&path).unwrap();
                 assert!(!std::path::Path::new(&path).exists());
             }
@@ -3696,9 +3714,11 @@ mod tests {
                         let snapshot = &snapshots[0];
                         let store = dataset.object_store(None).await.unwrap();
                         let path = dataset.branch_location().path.clone();
+                        let dir_id = crate::store_base::mem_wal_dir_id(&dataset).await.unwrap();
                         let manifests = ShardManifestStore::new(
                             store.clone(),
                             &path,
+                            &dir_id,
                             snapshot.shard_id,
                             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
                         );
@@ -3714,10 +3734,12 @@ mod tests {
                         for generation in &snapshot.sstables {
                             store
                                 .remove_dir_all(
-                                    path.clone()
-                                        .join("_mem_wal")
-                                        .join(snapshot.shard_id.to_string().as_str())
-                                        .join(generation.path.as_str()),
+                                    lance::dataset::mem_wal::util::shard_base_path(
+                                        &path,
+                                        &dir_id,
+                                        &snapshot.shard_id,
+                                    )
+                                    .join(generation.path.as_str()),
                                 )
                                 .await
                                 .unwrap();
@@ -4240,6 +4262,9 @@ mod tests {
         let manifests = ShardManifestStore::new(
             store.base.dataset.object_store(None).await.unwrap(),
             &store.base.dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&store.base.dataset)
+                .await
+                .unwrap(),
             store.base.write_shard,
             16,
         );
@@ -4322,10 +4347,13 @@ mod tests {
         let object_store = store.base.dataset.object_store(None).await.unwrap();
         let path = &store.base.dataset.branch_location().path;
         let shard = store.base.write_shard;
-        let manifests = ShardManifestStore::new(object_store.clone(), path, shard, 16);
+        let dir_id = crate::store_base::mem_wal_dir_id(&store.base.dataset)
+            .await
+            .unwrap();
+        let manifests = ShardManifestStore::new(object_store.clone(), path, &dir_id, shard, 16);
         let before = manifests.refresh_latest().await.unwrap().unwrap();
         let gate = Arc::new(RaceThenRevoke {
-            peer: ShardManifestStore::new(object_store, path, shard, 16),
+            peer: ShardManifestStore::new(object_store, path, &dir_id, shard, 16),
             epoch: before.writer_epoch,
             admitted: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -4850,7 +4878,9 @@ mod tests {
         for snapshot in snapshots {
             for generation in snapshot.sstables {
                 std::fs::remove_dir_all(
-                    reader.flushed_generation_uri(snapshot.shard_id, &generation.path),
+                    reader
+                        .base
+                        .generation_on_disk(snapshot.shard_id, &generation.path),
                 )
                 .unwrap();
             }
@@ -4922,7 +4952,8 @@ mod tests {
                             .flat_map(|snapshot| {
                                 snapshot.sstables.iter().map(|generation| {
                                     reader
-                                        .flushed_generation_uri(snapshot.shard_id, &generation.path)
+                                        .base
+                                        .generation_on_disk(snapshot.shard_id, &generation.path)
                                 })
                             })
                             .collect();
@@ -5009,7 +5040,7 @@ mod tests {
                         .into_iter()
                         .map(move |generation| (snapshot.shard_id, generation.path))
                 })
-                .map(|(shard, path)| writer.flushed_generation_uri(shard, &path))
+                .map(|(shard, path)| writer.base.generation_on_disk(shard, &path))
                 .collect();
             assert_eq!(paths.len(), 1);
             if grouped {
@@ -5145,7 +5176,9 @@ mod tests {
                 for snapshot in writer.wal_shard_snapshots().await.unwrap() {
                     for generation in snapshot.sstables {
                         paths.push(
-                            writer.flushed_generation_uri(snapshot.shard_id, &generation.path),
+                            writer
+                                .base
+                                .generation_on_disk(snapshot.shard_id, &generation.path),
                         );
                     }
                 }
@@ -5258,7 +5291,9 @@ mod tests {
                 for snapshot in &snapshots {
                     for generation in &snapshot.sstables {
                         paths.push(
-                            writer.flushed_generation_uri(snapshot.shard_id, &generation.path),
+                            writer
+                                .base
+                                .generation_on_disk(snapshot.shard_id, &generation.path),
                         );
                     }
                 }
@@ -5341,7 +5376,11 @@ mod tests {
             let mut paths = Vec::new();
             for snapshot in &snapshots {
                 for generation in &snapshot.sstables {
-                    paths.push(reader.flushed_generation_uri(snapshot.shard_id, &generation.path));
+                    paths.push(
+                        reader
+                            .base
+                            .generation_on_disk(snapshot.shard_id, &generation.path),
+                    );
                 }
             }
             assert_eq!(paths.len(), 1);
@@ -6171,6 +6210,9 @@ mod tests {
         let manifest_store = ShardManifestStore::new(
             object_store,
             &branch_location.path,
+            &crate::store_base::mem_wal_dir_id(&store.base.dataset)
+                .await
+                .unwrap(),
             store.base.write_shard,
             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
         );
@@ -6191,6 +6233,9 @@ mod tests {
         let manifest_store = ShardManifestStore::new(
             object_store,
             &branch_location.path,
+            &crate::store_base::mem_wal_dir_id(&store.base.dataset)
+                .await
+                .unwrap(),
             store.base.write_shard,
             DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
         );
@@ -6932,10 +6977,13 @@ mod tests {
         );
         let snapshots = store.wal_shard_snapshots().await.unwrap();
         let generation = &snapshots[0].sstables[0];
-        let wal =
-            Dataset::open(&store.flushed_generation_uri(snapshots[0].shard_id, &generation.path))
-                .await
-                .unwrap();
+        let wal = Dataset::open(
+            &store
+                .base
+                .generation_on_disk(snapshots[0].shard_id, &generation.path),
+        )
+        .await
+        .unwrap();
         assert!(
             RolloutStore::get_blob_from_dataset(&wal, "replace")
                 .await
@@ -9227,7 +9275,9 @@ mod tests {
                 .iter()
                 .flat_map(|snapshot| {
                     snapshot.sstables.iter().map(|generation| {
-                        writer.flushed_generation_uri(snapshot.shard_id, &generation.path)
+                        writer
+                            .base
+                            .generation_on_disk(snapshot.shard_id, &generation.path)
                     })
                 })
                 .collect();
@@ -9302,7 +9352,9 @@ mod tests {
             .iter()
             .flat_map(|snapshot| {
                 snapshot.sstables.iter().map(|generation| {
-                    writer.flushed_generation_uri(snapshot.shard_id, &generation.path)
+                    writer
+                        .base
+                        .generation_on_disk(snapshot.shard_id, &generation.path)
                 })
             })
             .collect();
@@ -9368,8 +9420,9 @@ mod tests {
         .await
         .unwrap();
         let snapshots = writer.wal_shard_snapshots().await.unwrap();
-        let generation_uri =
-            writer.flushed_generation_uri(snapshots[0].shard_id, &snapshots[0].sstables[0].path);
+        let generation_uri = writer
+            .base
+            .generation_on_disk(snapshots[0].shard_id, &snapshots[0].sstables[0].path);
         // Retain the generation manifest. Unlike a completed merge, no base
         // commit can recover this row: bounded retries must preserve the error.
         let path = generation_uri
@@ -9799,6 +9852,7 @@ mod tests {
     /// This is the core of "split the latency": at the HTTP layer these two are
     /// one route (flush is a query param), so if they are not distinguished here
     /// they cannot be distinguished anywhere.
+    #[cfg(feature = "metrics")]
     #[test]
     fn add_and_flush_emit_distinct_labelled_histograms() {
         use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -9887,6 +9941,7 @@ mod tests {
     /// Every label combination times every bucket is a separate exported series,
     /// and in Datadog a separately-billed custom metric, so this is a cost
     /// regression test as much as a correctness one.
+    #[cfg(feature = "metrics")]
     #[test]
     fn latency_histograms_carry_only_bounded_labels() {
         use metrics_util::debugging::DebuggingRecorder;

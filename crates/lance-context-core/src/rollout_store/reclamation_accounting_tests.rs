@@ -73,11 +73,14 @@ async fn retry_counts_only_generations_removed_by_its_successful_write() {
         }
         let object_store = store.base.dataset.object_store(None).await.unwrap();
         let path = &store.base.dataset.branch_location().path;
+        let dir_id = crate::store_base::mem_wal_dir_id(&store.base.dataset)
+            .await
+            .unwrap();
         let shard = store.base.write_shard;
-        let writer = ShardManifestStore::new(object_store.clone(), path, shard, 16);
+        let writer = ShardManifestStore::new(object_store.clone(), path, &dir_id, shard, 16);
         let before = writer.refresh_latest().await.unwrap().unwrap();
         assert_eq!(before.sstables.len(), count);
-        let peer = ShardManifestStore::new(object_store, path, shard, 16);
+        let peer = ShardManifestStore::new(object_store, path, &dir_id, shard, 16);
         let scope = MergeWriteScope::with_authorizer(Arc::new(PeerDrainsFirst {
             peer,
             once: AtomicBool::new(true),
@@ -209,8 +212,11 @@ async fn uncertain_drain_does_not_claim_confirmed_reclamation() {
     store.flush().await.unwrap();
     let original = store.base.dataset.object_store(None).await.unwrap();
     let path = &store.base.dataset.branch_location().path;
+    let dir_id = crate::store_base::mem_wal_dir_id(&store.base.dataset)
+        .await
+        .unwrap();
     let shard = store.base.write_shard;
-    let reader = ShardManifestStore::new(original.clone(), path, shard, 16);
+    let reader = ShardManifestStore::new(original.clone(), path, &dir_id, shard, 16);
     let before = reader.refresh_latest().await.unwrap().unwrap();
     let gate = Arc::new(DrainGate::default());
     let mut wrapped = (*original).clone();
@@ -218,7 +224,7 @@ async fn uncertain_drain_does_not_claim_confirmed_reclamation() {
         inner: wrapped.inner,
         gate: gate.clone(),
     });
-    let writer = ShardManifestStore::new(Arc::new(wrapped), path, shard, 16);
+    let writer = ShardManifestStore::new(Arc::new(wrapped), path, &dir_id, shard, 16);
     let scope = MergeWriteScope::with_authorizer(Arc::new(Allow));
     gate.fail_response.store(true, Ordering::SeqCst);
     assert!(scope
@@ -257,8 +263,11 @@ async fn cancelled_drain_counts_actual_removals_in_its_original_scope() {
     store.flush().await.unwrap();
     let original = store.base.dataset.object_store(None).await.unwrap();
     let path = &store.base.dataset.branch_location().path;
+    let dir_id = crate::store_base::mem_wal_dir_id(&store.base.dataset)
+        .await
+        .unwrap();
     let shard = store.base.write_shard;
-    let reader = ShardManifestStore::new(original.clone(), path, shard, 16);
+    let reader = ShardManifestStore::new(original.clone(), path, &dir_id, shard, 16);
     let before = reader.refresh_latest().await.unwrap().unwrap();
     let generations: std::collections::HashSet<_> =
         before.sstables.iter().map(|s| s.generation).collect();
@@ -269,7 +278,7 @@ async fn cancelled_drain_counts_actual_removals_in_its_original_scope() {
         inner: wrapped.inner,
         gate: gate.clone(),
     });
-    let writer = ShardManifestStore::new(Arc::new(wrapped), path, shard, 16);
+    let writer = ShardManifestStore::new(Arc::new(wrapped), path, &dir_id, shard, 16);
     let scope = MergeWriteScope::with_authorizer(Arc::new(Allow));
     let unrelated = MergeWriteScope::with_authorizer(Arc::new(Allow));
     gate.pause.store(true, Ordering::SeqCst);
@@ -313,6 +322,7 @@ async fn cancelled_drain_counts_actual_removals_in_its_original_scope() {
     let replay = ShardManifestStore::new(
         store.base.dataset.object_store(None).await.unwrap(),
         path,
+        &dir_id,
         shard,
         16,
     );

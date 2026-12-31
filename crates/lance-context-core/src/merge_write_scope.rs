@@ -366,7 +366,7 @@ where
         // Hold the final memory charge outside it until actual closures exit,
         // even on panic. Drop this hold before declaring preparation drained.
         let retention = hold;
-        let result = lance_core::utils::tokio::join_cpu_tasks(scope.run(work)).await;
+        let result = scope.run(work).await;
         drop(retention);
         let _ = send.send(result);
     });
@@ -800,6 +800,7 @@ pub async fn fence_manifest_versions(
         let store = lance::dataset::mem_wal::ShardManifestStore::new(
             dataset.object_store(None).await?,
             &dataset.branch_location().path,
+            &crate::store_base::mem_wal_dir_id(&dataset).await?,
             id,
             16,
         );

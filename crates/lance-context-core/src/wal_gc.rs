@@ -645,7 +645,7 @@ mod tests {
             let shard = Uuid::new_v4();
             // Metadata-only fixture for cancellation; real base publication is
             // covered by the paused rollout reader / grouped merge tests.
-            let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+            let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
             manifests
                 .initialize_shard(0, Default::default())
                 .await
@@ -662,6 +662,7 @@ mod tests {
             let keys = crate::wal_retirement::record(
                 store.clone(),
                 &root,
+                "",
                 shard,
                 vec![crate::rollout_append::Generation {
                     number: 1,
@@ -755,7 +756,7 @@ mod tests {
             .await
             .unwrap();
         let shard = Uuid::new_v4();
-        let manifests = ShardManifestStore::new(store.clone(), &root, shard, 16);
+        let manifests = ShardManifestStore::new(store.clone(), &root, "", shard, 16);
         manifests
             .initialize_shard(0, Default::default())
             .await
@@ -777,6 +778,7 @@ mod tests {
                 crate::wal_retirement::record(
                     store.clone(),
                     &root,
+                    "",
                     shard,
                     vec![crate::rollout_append::Generation {
                         number,

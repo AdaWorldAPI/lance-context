@@ -24,16 +24,19 @@ pub(crate) async fn from_dataset(dataset: &Dataset) -> Result<Vec<ShardWatermark
     let merged = Arc::new(crate::rollout_append::watermarks(dataset).await?);
     let object_store = dataset.object_store(None).await?;
     let branch_path = dataset.branch_location().path.clone();
+    let dir_id = Arc::<str>::from(crate::store_base::mem_wal_dir_id(dataset).await?);
     let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
     let marks: Vec<Option<ShardWatermark>> = stream::iter(shard_ids)
         .map(|shard_id| {
             let object_store = object_store.clone();
             let branch_path = branch_path.clone();
+            let dir_id = dir_id.clone();
             let merged = merged.clone();
             async move {
                 let store = ShardManifestStore::new(
                     object_store,
                     &branch_path,
+                    &dir_id,
                     shard_id,
                     DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
                 );
@@ -117,6 +120,7 @@ mod tests {
                 .map(|g| SsTable::unmeasured(*g, format!("gen-{g}")))
                 .collect(),
             status: ShardStatus::Active,
+            sealed_by: None,
         }
     }
 

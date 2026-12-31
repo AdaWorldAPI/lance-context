@@ -30,9 +30,9 @@ const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 /// empty-result caches. Capacity/storage errors are unknown demand, never empty;
 /// callers must retain their ordinary admission/recovery path on error.
 pub async fn has_pending_wal(uri: &str) -> lance::Result<bool> {
-    // These are canonical main-branch storage URIs from the scheduler. Opening
-    // only the object store avoids reading the base manifest/schema or listing
-    // its version history merely to inspect WAL presence.
+    // The base manifest names the log's directory, so it has to be read once.
+    // Everything after that stays within the budget.
+    let dir_id = crate::store_base::mem_wal_dir_id(&lance::Dataset::open(uri).await?).await?;
     let budget = Arc::new(Budget::default());
     let started = std::time::Instant::now();
     let (store, base) = lance_io::object_store::ObjectStore::from_uri_and_params(
@@ -44,7 +44,7 @@ pub async fn has_pending_wal(uri: &str) -> lance::Result<bool> {
         },
     )
     .await?;
-    let result = observe_wal(&store, &base).await;
+    let result = observe_wal(&store, &base, &dir_id).await;
     tracing::debug!(
         uri,
         elapsed_seconds = started.elapsed().as_secs_f64(),
@@ -64,6 +64,7 @@ pub async fn has_pending_wal(uri: &str) -> lance::Result<bool> {
 async fn observe_wal(
     store: &Arc<lance_io::object_store::ObjectStore>,
     base: &Path,
+    dir_id: &str,
 ) -> lance::Result<bool> {
     let mut shards = Vec::new();
     let mut page_token = None;
@@ -71,7 +72,7 @@ async fn observe_wal(
     loop {
         let page = store
             .read_dir_page(
-                base.clone().join("_mem_wal"),
+                lance::dataset::mem_wal::util::mem_wal_path(base, dir_id),
                 ReadDirOptions {
                     page_token,
                     limit: Some(LIST_PAGE_SIZE),
@@ -103,7 +104,7 @@ async fn observe_wal(
     for shard in shards {
         // One manifest at a time; one forward HEAD per scan step. A stale hint
         // can exhaust the request budget but cannot turn an error into empty.
-        let manifest = ShardManifestStore::new(store.clone(), base, shard, 1)
+        let manifest = ShardManifestStore::new(store.clone(), base, dir_id, shard, 1)
             .refresh_latest()
             .await?;
         let Some(manifest) = manifest else {
@@ -378,8 +379,16 @@ mod tests {
             }
             removed
         }
-        assert!(remove_data(&dir.path().join("_mem_wal")) > 0);
+        assert!(remove_data(&log(dir.path())) > 0);
         assert!(has_pending_wal(uri).await.unwrap());
+    }
+
+    fn log(table: &std::path::Path) -> std::path::PathBuf {
+        std::fs::read_dir(table)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|entry| entry.to_str().unwrap().ends_with("_mem_wal"))
+            .unwrap()
     }
 
     #[tokio::test]
@@ -388,7 +397,7 @@ mod tests {
         let uri = dir.path().to_str().unwrap();
         let store = writer(uri, "writer").await;
         add(&store, "sealed").await;
-        let wal = dir.path().join("_mem_wal");
+        let wal = log(dir.path());
         for entry in std::fs::read_dir(&wal).unwrap() {
             let path = entry.unwrap().path().join("manifest");
             if path.is_dir() {
@@ -445,8 +454,10 @@ mod tests {
     async fn oversized_local_directory_and_missing_store_are_unknown() {
         let dir = tempfile::tempdir().unwrap();
         assert!(has_pending_wal(dir.path().to_str().unwrap()).await.is_err());
-        let wal = dir.path().join("_mem_wal");
-        std::fs::create_dir(&wal).unwrap();
+        let store = writer(dir.path().to_str().unwrap(), "writer").await;
+        add(&store, "sealed").await;
+        assert!(has_pending_wal(dir.path().to_str().unwrap()).await.unwrap());
+        let wal = log(dir.path());
         for _ in 0..=MAX_SHARDS {
             std::fs::create_dir(wal.join(uuid::Uuid::new_v4().to_string())).unwrap();
         }

@@ -75,7 +75,7 @@ async fn check_compaction_coverage(mixed: bool) -> Result<()> {
         old.to_vec()
     };
     let mut result = CompactionTask {
-        task: TaskData { fragments },
+        task: TaskData::rewrite_fragments(fragments),
         read_version: base.version_id(),
         options: CompactionOptions {
             target_rows_per_fragment: 4,

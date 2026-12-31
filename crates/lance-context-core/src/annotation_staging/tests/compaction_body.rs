@@ -78,9 +78,7 @@ async fn read_all(dataset: &Dataset) -> Result<RecordBatch> {
 
 async fn rewrite(base: Arc<Dataset>) -> Result<Arc<Dataset>> {
     let mut result = CompactionTask {
-        task: TaskData {
-            fragments: base.manifest().fragments.as_ref().clone(),
-        },
+        task: TaskData::rewrite_fragments(base.manifest().fragments.as_ref().clone()),
         read_version: base.version_id(),
         options: CompactionOptions {
             target_rows_per_fragment: 16,

@@ -408,6 +408,7 @@ impl StorageBase {
                     let drain_store = ShardManifestStore::new(
                         publisher.dataset.object_store(None).await?,
                         &publisher.dataset.branch_location().path,
+                        &mem_wal_dir_id(&publisher.dataset).await?,
                         shard.manifest.shard_id,
                         DEFAULT_MANIFEST_SCAN_BATCH_SIZE,
                     );
@@ -435,6 +436,7 @@ impl StorageBase {
                     let retirements = crate::wal_retirement::record(
                         publisher.dataset.object_store(None).await?,
                         &publisher.dataset.branch_location().path,
+                        &mem_wal_dir_id(&publisher.dataset).await?,
                         shard.manifest.shard_id,
                         retiring,
                     )
