@@ -1,4 +1,3 @@
 [workspace]
 members=["crates/lance-context-core","crates/lance-context-api"]
 resolver="2"
-[workspace.package]

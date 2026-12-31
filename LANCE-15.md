@@ -14,8 +14,8 @@ when upstream moves to Lance 15, use `main` again and delete it.
 
 Lance 15 gives each write-ahead log a directory of its own (`_{id}_mem_wal`) and
 refuses a merge that doesn't name the log it came from. Every path into a log now
-asks the table for that id. Tables with a log from before keep working: their id is
-empty.
+asks the table for that id. An empty id stands for the
+old directory; no table written by Lance 14 has been tried with this branch.
 
 ## What it does without
 
