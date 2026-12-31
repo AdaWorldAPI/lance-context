@@ -2638,10 +2638,18 @@ impl StorageBase {
         if self.is_version_pinned() {
             return Ok(Vec::new());
         }
-        let object_store = self.dataset.object_store(None).await?;
-        let branch_path = self.dataset.branch_location().path.clone();
-        let dir_id: Arc<str> = Arc::from(mem_wal_dir_id(&self.dataset).await?);
-        let shard_ids = self.dataset.list_mem_wal_latest_shard_ids().await?;
+        // A handle from before the log was initialized knows none of its shards.
+        let mut newer;
+        let mut dataset = &self.dataset;
+        if dataset.mem_wal_index_details().await?.is_none() {
+            newer = self.dataset.clone();
+            newer.checkout_latest().await?;
+            dataset = &newer;
+        }
+        let object_store = dataset.object_store(None).await?;
+        let branch_path = dataset.branch_location().path.clone();
+        let dir_id: Arc<str> = Arc::from(mem_wal_dir_id(dataset).await?);
+        let shard_ids = dataset.list_mem_wal_latest_shard_ids().await?;
         let warn_at = self.pending_generations_warn;
         let max_at = self.pending_generations_max;
         let uri: Arc<str> = Arc::from(self.dataset.uri());

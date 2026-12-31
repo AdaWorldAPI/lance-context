@@ -434,27 +434,47 @@ pub async fn has_sealed_wal(
 /// Resolve the base's storage and WAL root once, then refresh each shard's latest
 /// manifest. Retain only the storage handle and path, so a long merge does not
 /// pin an obsolete base manifest. No watermarks or empty results are cached.
+/// A table whose log is not initialized yet is looked at again on each check,
+/// because the initialization decides the directory.
 pub struct SealedWalProbe {
+    uri: String,
+    session: Option<Arc<Session>>,
     store: Arc<lance_io::object_store::ObjectStore>,
     root: object_store::path::Path,
-    dir_id: String,
+    dir_id: Option<String>,
 }
 
 impl SealedWalProbe {
     pub async fn open(uri: &str, session: Option<Arc<Session>>) -> Result<Self> {
-        let dataset = StorageBase::load_with_options(uri, None, session).await?;
+        let dataset = StorageBase::load_with_options(uri, None, session.clone()).await?;
         Ok(Self {
+            uri: uri.to_string(),
+            session,
             store: dataset.object_store(None).await?,
             root: dataset.branch_location().path.clone(),
-            dir_id: crate::store_base::mem_wal_dir_id(&dataset).await?,
+            dir_id: Self::initialized(&dataset).await?,
         })
     }
 
+    /// The directory of the log, if there is one yet.
+    async fn initialized(dataset: &Dataset) -> Result<Option<String>> {
+        let details = dataset.mem_wal_index_details().await?;
+        Ok(details.map(|details| details.dir_id))
+    }
+
     pub async fn has_sealed_wal(&self, shard: &str) -> Result<bool> {
+        let dir_id = match &self.dir_id {
+            Some(dir_id) => dir_id.clone(),
+            None => {
+                let now =
+                    StorageBase::load_with_options(&self.uri, None, self.session.clone()).await?;
+                Self::initialized(&now).await?.unwrap_or_default()
+            }
+        };
         Ok(ShardManifestStore::new(
             self.store.clone(),
             &self.root,
-            &self.dir_id,
+            &dir_id,
             derive_shard_id(Some(shard)),
             16,
         )

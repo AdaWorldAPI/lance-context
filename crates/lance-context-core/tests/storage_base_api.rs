@@ -2,9 +2,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_array::{LargeBinaryArray, RecordBatch, StringArray};
+use arrow_array::{LargeBinaryArray, RecordBatch, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
+use lance::dataset::mem_wal::DatasetMemWalExt;
+use lance::Dataset;
+use lance_context_core::rollout_append::SealedWalProbe;
 use lance_context_core::{FlushOutcome, ListSource, StorageBase, StorageBaseOptions};
 use tempfile::TempDir;
 
@@ -109,6 +112,32 @@ fn payloads(batches: &[RecordBatch]) -> BTreeMap<String, Vec<u8>> {
         }
     }
     result
+}
+
+#[tokio::test]
+async fn handles_from_before_the_wal_was_initialized_find_its_rows() {
+    let directory = TempDir::new().unwrap();
+    let uri = directory.path().to_str().unwrap();
+    let first = RecordBatchIterator::new([Ok(batch("base", "test", b"base"))], schema());
+    let plain = Dataset::write(first, uri, None).await.unwrap();
+    assert!(plain.mem_wal_index_details().await.unwrap().is_none());
+    let reader = open_reader(uri, options()).await;
+    let probe = SealedWalProbe::open(uri, None).await.unwrap();
+    assert!(!probe.has_sealed_wal("writer").await.unwrap());
+
+    let writer = StorageBase::open(uri, options(), true).await.unwrap();
+    writer
+        .put(vec![batch("logged", "test", b"logged")])
+        .await
+        .unwrap();
+
+    let keys = |rows: BTreeMap<String, Vec<u8>>| rows.into_keys().collect::<Vec<_>>();
+    let fresh = open_reader(uri, options()).await;
+    let seen = keys(payloads(&read_batches(&fresh, None, None).await));
+    assert_eq!(seen, ["base", "logged"], "a new handle");
+    let seen = keys(payloads(&read_batches(&reader, None, None).await));
+    assert_eq!(seen, ["base", "logged"], "the one from before");
+    assert!(probe.has_sealed_wal("writer").await.unwrap());
 }
 
 #[test]
