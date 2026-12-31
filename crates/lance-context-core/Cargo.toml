@@ -11,13 +11,33 @@ keywords = ["context", "multimodal", "lance", "agents", "storage"]
 categories = ["database", "data-structures", "science"]
 
 [features]
-default = ["metrics"]
+default = ["metrics", "datafusion-sql"]
+# The ad-hoc SQL console (`RolloutStore::query_sql`): DataFusion used as a query
+# engine (SQL parser, `SessionContext`, `MemTable`). Off removes only that
+# surface; Lance itself still depends on DataFusion, and the scanner filters,
+# record-batch streams and the paged LSM sort keep using it.
+datafusion-sql = []
 # Emit Prometheus metrics for store operations (add/flush/WAL merge latency).
 # Optional so downstream consumers embedding this library are not forced to take
 # the `metrics` dependency; call sites compile to nothing when disabled.
 metrics = ["dep:metrics"]
 # Opt-in storage diagnostics; share the application's existing metrics recorder.
 lance-io-metrics = ["metrics", "lance/metrics"]
+# Id lookups through lance-graph's Quack over a per-version u64 key lane
+# (`QuackIdLookup`). Off by default; the scanner arm needs nothing extra.
+quack = ["dep:lance-graph-quack", "dep:lance-graph-mask-risc"]
+# Rollout reads through positions, recipe lanes and a cube; no DataFusion on that path.
+lanes = [
+    "dep:lance-graph-contract",
+    "dep:lance-graph-dt64",
+    "dep:lance-graph-intake",
+    "dep:lance-graph-vrl",
+    "dep:lance-graph-xlog",
+]
+# The exploration harness: one evaluator's verdicts as a register of CE64
+# words over the W dimension (the thought is its W coordinate, never a
+# spelled id), certification as the decision, ACT-R only before it.
+explore = ["lanes", "dep:lance-graph-thought-git", "dep:lance-graph-act-r", "dep:causal-edge"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -58,6 +78,23 @@ clap = { version = "4", features = ["derive", "env"] }
 etcd-client = { version = "0.19", features = ["tls"] }
 tracing = "0.1"
 uuid = { version = "1.20.0", features = ["v4", "v5", "v7"] }
+lance-graph-quack = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-mask-risc = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+# Feature `lanes`: rollout reads in lance-graph's identity[index] shape (#2160):
+# positions under a sealed frame, lanes read in place through a VRL recipe
+# (#2177, #2178), groups as an xlog cube. None of these crates links lance.
+lance-graph-contract = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-dt64 = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-intake = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-vrl = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+lance-graph-xlog = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+# Feature `explore`: the exploration harness's judgements over resident
+# thoughts (H1). Thought-git's slots key every judgement.
+lance-graph-thought-git = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+# Feature `explore`, H2: ACT-R arbitration over judged thoughts.
+lance-graph-act-r = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
+# Feature `explore`: the CE64 word each verdict is (W, truth, certification).
+causal-edge = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main", optional = true }
 
 [dev-dependencies]
 # Snapshotting recorder so tests can assert which metric series an operation
@@ -65,6 +102,10 @@ uuid = { version = "1.20.0", features = ["v4", "v5", "v7"] }
 metrics-util = { version = "0.19", default-features = false, features = ["debugging"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util"] }
+# The in-memory exploration-loop probe (tests/loop_probe.rs, feature `lanes`):
+# the hot side's resident thoughts and the ACT-R arbitration.
+lance-graph-thought-git = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main" }
+lance-graph-act-r = { git = "https://github.com/AdaWorldAPI/lance-graph", branch = "main" }
 
 [[example]]
 name = "annotation_column_update"

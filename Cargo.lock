@@ -1200,6 +1200,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "causal-edge"
+version = "0.2.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+
+[[package]]
 name = "cbc"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4154,6 +4159,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "causal-edge",
  "chrono",
  "clap",
  "datafusion",
@@ -4163,6 +4169,15 @@ dependencies = [
  "lance-context-api",
  "lance-core",
  "lance-file",
+ "lance-graph-act-r",
+ "lance-graph-contract",
+ "lance-graph-dt64",
+ "lance-graph-intake",
+ "lance-graph-mask-risc",
+ "lance-graph-quack",
+ "lance-graph-thought-git",
+ "lance-graph-vrl",
+ "lance-graph-xlog",
  "lance-index",
  "lance-io",
  "lance-namespace",
@@ -4547,6 +4562,100 @@ dependencies = [
 ]
 
 [[package]]
+name = "lance-graph-act-r"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+
+[[package]]
+name = "lance-graph-contract"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "glob",
+ "serde",
+ "serde_yaml",
+]
+
+[[package]]
+name = "lance-graph-dt64"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "lance-graph-contract",
+]
+
+[[package]]
+name = "lance-graph-intake"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "lance-graph-contract",
+ "lance-graph-dt64",
+ "lance-graph-mask-risc",
+ "lance-graph-pg-row",
+ "lance-graph-quack",
+]
+
+[[package]]
+name = "lance-graph-mask-risc"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "ndarray 0.17.2",
+]
+
+[[package]]
+name = "lance-graph-pg-row"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "lance-graph-contract",
+ "lance-graph-dt64",
+ "lance-graph-mask-risc",
+ "lance-graph-quack",
+]
+
+[[package]]
+name = "lance-graph-quack"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "lance-graph-contract",
+ "lance-graph-mask-risc",
+]
+
+[[package]]
+name = "lance-graph-thought-git"
+version = "0.0.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "lance-graph-contract",
+ "ndarray 0.17.2",
+]
+
+[[package]]
+name = "lance-graph-vrl"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "lance-graph-contract",
+ "lance-graph-dt64",
+ "lance-graph-mask-risc",
+]
+
+[[package]]
+name = "lance-graph-xlog"
+version = "0.1.0"
+source = "git+https://github.com/AdaWorldAPI/lance-graph?branch=main#37c48e45892037991320ac7b2d61c4817ac772f8"
+dependencies = [
+ "lance-graph-contract",
+ "lance-graph-dt64",
+ "lance-graph-mask-risc",
+ "lance-graph-quack",
+ "ndarray 0.17.2",
+]
+
+[[package]]
 name = "lance-index"
 version = "14.0.3"
 dependencies = [
@@ -4597,7 +4706,7 @@ dependencies = [
  "libsais-rs",
  "log",
  "nalgebra",
- "ndarray",
+ "ndarray 0.16.1",
  "num-traits",
  "object_store 0.14.2",
  "prost",
@@ -5298,6 +5407,21 @@ dependencies = [
  "num-complex",
  "num-integer",
  "num-traits",
+ "portable-atomic",
+ "portable-atomic-util",
+ "rawpointer",
+]
+
+[[package]]
+name = "ndarray"
+version = "0.17.2"
+source = "git+https://github.com/AdaWorldAPI/ndarray?branch=master#2d730df893dc3c0c460cf0427b9068aaf029d1da"
+dependencies = [
+ "matrixmultiply",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "paste",
  "portable-atomic",
  "portable-atomic-util",
  "rawpointer",
@@ -7716,6 +7840,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_yaml"
+version = "0.9.34+deprecated"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
+dependencies = [
+ "indexmap 2.14.0",
+ "itoa",
+ "ryu",
+ "serde",
+ "unsafe-libyaml",
+]
+
+[[package]]
 name = "sha1"
 version = "0.10.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8729,6 +8866,12 @@ name = "unindent"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
+
+[[package]]
+name = "unsafe-libyaml"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
 
 [[package]]
 name = "untrusted"

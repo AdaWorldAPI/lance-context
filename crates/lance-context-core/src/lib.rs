@@ -9,12 +9,15 @@ mod datagen_store;
 mod document_store;
 pub mod etcd;
 mod eval;
+#[cfg(feature = "explore")]
+pub mod exploration;
 mod export;
 #[cfg(feature = "metrics")]
 pub mod flush_health;
 pub mod generic_codec;
 mod generic_store;
 mod id;
+pub mod id_lookup;
 mod key_index;
 pub mod legacy_retirement;
 pub mod merge_budget;
@@ -28,6 +31,8 @@ mod registry;
 mod registry_etcd;
 mod rollout;
 pub mod rollout_append;
+#[cfg(feature = "lanes")]
+pub mod rollout_lanes;
 mod rollout_store;
 pub mod serde;
 pub mod shredding;
@@ -83,6 +88,12 @@ pub use export::{
 pub use generic_codec::{batch_to_rows, ids_from_batch, rows_to_batch, Row};
 pub use generic_store::{GenericStore, GenericStoreOptions};
 pub use id::{generate_id, new_uuid};
+#[cfg(feature = "quack")]
+pub use id_lookup::QuackIdLookup;
+pub use id_lookup::{
+    ComparingIdLookup, ComparisonReport, IdLookup, IdLookupView, RoutedIdLookup, RoutingReport,
+    ScannerIdLookup,
+};
 pub use key_index::KeyIndexType;
 pub use merge_budget::{MergeMemoryBudget, MergeReservation, MergeReservationHold};
 pub use namespace::{ContextNamespace, PartitionInfo, PartitionSelector, PartitionSpec};
@@ -99,9 +110,10 @@ pub use registry_etcd::EtcdRegistry;
 pub use rollout::{RolloutRecord, ROLE_ARTIFACT, ROLE_ASSISTANT, ROLE_GRADE, ROLE_TOOL};
 pub use rollout_store::{
     rollout_schema, ListSource, PreparedMerge, RolloutFilters, RolloutObservation, RolloutPage,
-    RolloutStore, RolloutStoreOptions, SqlQueryResult, SQL_MAX_RESULT_ROWS, SQL_MAX_SCAN_ROWS,
-    SQL_TABLE_NAME,
+    RolloutStore, RolloutStoreOptions,
 };
+#[cfg(feature = "datafusion-sql")]
+pub use rollout_store::{SqlQueryResult, SQL_MAX_RESULT_ROWS, SQL_MAX_SCAN_ROWS, SQL_TABLE_NAME};
 // Schema declaration lives in the API crate: it is part of the wire contract.
 pub use lance_context_api::{
     trace_schema, ColumnSpec, ColumnType, SchemaSpec, TraceRecord, TraceStore, ID_COLUMN,
